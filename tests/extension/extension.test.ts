@@ -785,14 +785,248 @@ describe("MCP companion extension composition", () => {
     expect(diagnostics.map((entry) => entry.event)).toEqual([
       "session.started",
       "session.tracker_registered",
+      "dap.lifecycle_response",
       "adapter.control_response_failed",
     ]);
-    expect(diagnostics[2]?.details).toMatchObject({
+    const controlFailure = diagnostics.find(
+      (entry) => entry.event === "adapter.control_response_failed",
+    );
+    expect(controlFailure?.details).toMatchObject({
       command: "continue",
       detail: "Not stopped at <path>",
     });
     expect(JSON.stringify(diagnostics)).not.toContain("secret-raw-session-id");
     expect(JSON.stringify(diagnostics)).not.toContain("C:\\\\private");
+
+    await runtime.dispose();
+  });
+
+  it("handles F5 lifecycle, DAP init diagnostics, and idempotent tracker/session termination in both orders", async () => {
+    const diagnostics: Array<{ event: string; details?: Record<string, unknown> }> = [];
+    const setup = harness({
+      diagnostics: (event, details) => diagnostics.push({ event, details }),
+    });
+    const runtime = await activateWithDependencies(setup.context, setup.boundary);
+    const bridge = setup.bridge();
+
+    // Order 1: normal F5 start -> onDidTerminateDebugSession -> tracker onWillStopSession/onExit
+    const first = session("f5-session-1");
+    setup.listeners.start?.(first as unknown as vscode.DebugSession);
+    const firstTracker = await setup.listeners.tracker!.createDebugAdapterTracker(
+      first as unknown as vscode.DebugSession,
+    );
+    firstTracker!.onWillStartSession?.();
+    firstTracker!.onWillReceiveMessage?.({
+      seq: 1,
+      type: "request",
+      command: "initialize",
+      arguments: { secretClientArg: "DO_NOT_LOG" },
+    });
+    firstTracker!.onDidSendMessage?.({
+      type: "response",
+      request_seq: 1,
+      command: "initialize",
+      success: true,
+      body: { secretCapabilities: "DO_NOT_LOG" },
+    });
+    firstTracker!.onWillReceiveMessage?.({
+      seq: 2,
+      type: "request",
+      command: "attach",
+      arguments: { endPoint: "127.0.0.1:10000" },
+    });
+    firstTracker!.onDidSendMessage?.({
+      type: "response",
+      request_seq: 2,
+      command: "attach",
+      success: true,
+    });
+    firstTracker!.onDidSendMessage?.({ type: "event", event: "initialized" });
+    firstTracker!.onWillReceiveMessage?.({
+      seq: 3,
+      type: "request",
+      command: "configurationDone",
+    });
+    firstTracker!.onDidSendMessage?.({
+      type: "response",
+      request_seq: 3,
+      command: "configurationDone",
+      success: true,
+    });
+
+    await expect(request(bridge, "unity_debug_status", {})).resolves.toMatchObject({
+      state: "running",
+      session: { tracked: true },
+    });
+
+    setup.listeners.terminate?.(first as unknown as vscode.DebugSession);
+    await Promise.resolve();
+    firstTracker!.onWillStopSession?.();
+    firstTracker!.onExit?.(0, undefined);
+    await Promise.resolve();
+
+    await expect(request(bridge, "unity_debug_list_sessions", {})).resolves.toEqual({
+      sessions: [],
+    });
+    await expect(request(bridge, "unity_debug_status", {})).resolves.toEqual({
+      session: null,
+      state: "not-attached",
+      eventSequence: 0,
+    });
+
+    // Order 2: tracker onWillStopSession -> onExit -> onDidTerminateDebugSession
+    const second = session("f5-session-2");
+    setup.listeners.start?.(second as unknown as vscode.DebugSession);
+    const secondTracker = await setup.listeners.tracker!.createDebugAdapterTracker(
+      second as unknown as vscode.DebugSession,
+    );
+    secondTracker!.onDidSendMessage?.({
+      type: "response",
+      request_seq: 10,
+      command: "attach",
+      success: true,
+    });
+    const waitingTerminated = request(bridge, "unity_debug_wait_for_event", {
+      afterSequence: 0,
+      kinds: ["terminated"],
+      timeoutMs: 1_000,
+    }) as Promise<{ event: { kind: string } }>;
+
+    secondTracker!.onWillStopSession?.();
+    await expect(request(bridge, "unity_debug_status", {})).resolves.toMatchObject({
+      state: "running",
+    });
+    secondTracker!.onExit?.(0, undefined);
+    setup.listeners.terminate?.(second as unknown as vscode.DebugSession);
+
+    await expect(waitingTerminated).resolves.toMatchObject({
+      event: { kind: "terminated" },
+    });
+    await Promise.resolve();
+    await expect(request(bridge, "unity_debug_list_sessions", {})).resolves.toEqual({
+      sessions: [],
+    });
+
+    expect(diagnostics.some((entry) =>
+      entry.event === "dap.lifecycle_request" && entry.details?.command === "initialize"
+    )).toBe(true);
+    expect(diagnostics.some((entry) =>
+      entry.event === "dap.lifecycle_response" &&
+      entry.details?.command === "attach" &&
+      entry.details?.success === true
+    )).toBe(true);
+    expect(diagnostics.some((entry) =>
+      entry.event === "dap.lifecycle_event" && entry.details?.event === "initialized"
+    )).toBe(true);
+    expect(diagnostics.some((entry) => entry.event === "tracker.will_stop")).toBe(true);
+    expect(diagnostics.some((entry) => entry.event === "tracker.exit")).toBe(true);
+    expect(JSON.stringify(diagnostics)).not.toContain("DO_NOT_LOG");
+    expect(JSON.stringify(diagnostics)).not.toContain("127.0.0.1:10000");
+
+    await runtime.dispose();
+  });
+
+  it("records tracker.error without terminating a live session and cleans up failed starting sessions on onExit", async () => {
+    const diagnostics: Array<{ event: string; details?: Record<string, unknown> }> = [];
+    const setup = harness({
+      diagnostics: (event, details) => diagnostics.push({ event, details }),
+    });
+    const runtime = await activateWithDependencies(setup.context, setup.boundary);
+    const bridge = setup.bridge();
+
+    const live = session("live-with-error");
+    const liveTracker = await setup.listeners.tracker!.createDebugAdapterTracker(
+      live as unknown as vscode.DebugSession,
+    );
+    liveTracker!.onDidSendMessage?.({
+      type: "response",
+      command: "attach",
+      success: true,
+    });
+
+    // onError must NOT remove or terminate a live session by itself.
+    liveTracker!.onError?.(new Error("transient socket warning at C:\\private\\file.cs"));
+    await Promise.resolve();
+    await expect(request(bridge, "unity_debug_status", {})).resolves.toMatchObject({
+      state: "running",
+      session: { tracked: true },
+    });
+    expect(diagnostics.some((entry) =>
+      entry.event === "tracker.error" &&
+      entry.details?.detail === "transient socket warning at <path>"
+    )).toBe(true);
+
+    // Cleanup live session first, then verify a failed starting session cleans up via onExit alone.
+    setup.listeners.terminate?.(live as unknown as vscode.DebugSession);
+    await Promise.resolve();
+
+    const failedStarting = session("aborted-during-start");
+    const failedTracker = await setup.listeners.tracker!.createDebugAdapterTracker(
+      failedStarting as unknown as vscode.DebugSession,
+    );
+    await expect(request(bridge, "unity_debug_list_sessions", {})).resolves.toMatchObject({
+      sessions: [{ tracked: true, state: "starting" }],
+    });
+
+    // Adapter exits before attach completes, with NO onDidTerminateDebugSession event.
+    failedTracker!.onExit?.(1, undefined);
+    await Promise.resolve();
+    await expect(request(bridge, "unity_debug_list_sessions", {})).resolves.toEqual({
+      sessions: [],
+    });
+
+    await runtime.dispose();
+  });
+
+  it("protects a replacement runtime from delayed callbacks of a terminated tracker", async () => {
+    const original = session("reused-tracker-id");
+    const replacement = session("reused-tracker-id");
+    const setup = harness();
+    const runtime = await activateWithDependencies(setup.context, setup.boundary);
+    const bridge = setup.bridge();
+
+    const originalTracker = await setup.listeners.tracker!.createDebugAdapterTracker(
+      original as unknown as vscode.DebugSession,
+    );
+    originalTracker!.onDidSendMessage?.({
+      type: "response",
+      command: "attach",
+      success: true,
+    });
+    const firstStatus = await request(bridge, "unity_debug_status", {}) as {
+      session: { sessionRef: string };
+    };
+
+    // Original tracker exits, and BEFORE microtask cleanup a replacement session with same ID starts.
+    originalTracker!.onExit?.(0, undefined);
+    const replacementTracker = await setup.listeners.tracker!.createDebugAdapterTracker(
+      replacement as unknown as vscode.DebugSession,
+    );
+    replacementTracker!.onDidSendMessage?.({
+      type: "response",
+      command: "attach",
+      success: true,
+    });
+    await Promise.resolve();
+
+    // Delayed callbacks from the old tracker or old session object must not touch the replacement.
+    originalTracker!.onWillStopSession?.();
+    originalTracker!.onError?.(new Error("late old error"));
+    originalTracker!.onExit?.(1, "SIGTERM");
+    originalTracker!.onDidSendMessage?.({
+      type: "event",
+      event: "terminated",
+      body: {},
+    });
+    setup.listeners.terminate?.(original as unknown as vscode.DebugSession);
+    await Promise.resolve();
+
+    const listed = await request(bridge, "unity_debug_list_sessions", {}) as {
+      sessions: Array<{ sessionRef: string; state: string }>;
+    };
+    expect(listed.sessions).toHaveLength(1);
+    expect(listed.sessions[0]!.sessionRef).not.toBe(firstStatus.session.sessionRef);
+    expect(listed.sessions[0]!.state).toBe("running");
 
     await runtime.dispose();
   });

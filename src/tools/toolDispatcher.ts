@@ -50,6 +50,7 @@ import {
   cancelledError,
   configurationNotFoundError,
   configurationStartFailedError,
+  configurationStartInProgressError,
   configurationWorkspaceNotAllowedError,
   launchConfigurationError,
   noTargetError,
@@ -116,6 +117,7 @@ interface ClientState {
   active: boolean;
   selectionRef?: string;
   releasedSessionRef?: string;
+  suppressedAutoSelectRefs?: Set<string>;
   targets?: TargetCapabilities;
   targetOperation?: object;
 }
@@ -227,6 +229,7 @@ export class ToolDispatcher {
   readonly #clients = new Map<string, ClientState>();
   readonly #sessionWaiters = new Set<() => void>();
   readonly #sessionWaitCancels = new Set<() => void>();
+  readonly #inFlightConfigStarts = new Map<string, Promise<boolean>>();
   readonly #observedStates = new Map<string, ObservedSessionState>();
   readonly #controlTransitions = new Map<string, ControlTransition>();
 
@@ -421,6 +424,7 @@ export class ToolDispatcher {
       state.active = false;
       state.selectionRef = undefined;
       state.releasedSessionRef = undefined;
+      state.suppressedAutoSelectRefs = undefined;
       state.targets = undefined;
       state.targetOperation = undefined;
       this.#clients.delete(clientId);
@@ -1175,6 +1179,18 @@ export class ToolDispatcher {
   }
 
   #cleanupSessionRuntime(sessionRef: string): void {
+    const survivingRefs = this.#sessions.list()
+      .map((selection) => selection.sessionRef)
+      .filter((candidate) => candidate !== sessionRef);
+    for (const client of this.#clients.values()) {
+      if (client.selectionRef === sessionRef && survivingRefs.length > 0) {
+        this.#suppressAutoSelect(client, survivingRefs);
+      }
+      client.suppressedAutoSelectRefs?.delete(sessionRef);
+      if (client.suppressedAutoSelectRefs?.size === 0) {
+        client.suppressedAutoSelectRefs = undefined;
+      }
+    }
     this.#references.invalidate(sessionRef);
     this.#observedStates.delete(sessionRef);
     this.#controlTransitions.delete(sessionRef);
@@ -1439,22 +1455,31 @@ export class ToolDispatcher {
   #resolveImplicitSelection(clientId: string): ImplicitSelection {
     const client = this.#clients.get(clientId);
     if (client?.selectionRef !== undefined) {
+      const cachedRef = client.selectionRef;
       try {
         return Object.freeze({
           kind: "selected",
-          selection: this.#sessions.select(client.selectionRef),
+          selection: this.#sessions.select(cachedRef),
         });
       } catch (error) {
+        const survivingRefs = this.#sessions.list()
+          .map((selection) => selection.sessionRef)
+          .filter((candidate) => candidate !== cachedRef);
+        if (survivingRefs.length > 0) {
+          this.#suppressAutoSelect(client, survivingRefs);
+        }
         client.selectionRef = undefined;
         return Object.freeze({ kind: "stale", error });
       }
     }
 
     this.#forgetReleasedSession(client);
+    this.#pruneSuppressedAutoSelect(client);
     const eligible = this.#eligibleTrackedSessions();
     if (
       eligible.length === 1 &&
-      client?.releasedSessionRef === eligible[0]?.sessionRef
+      (client?.releasedSessionRef === eligible[0]?.sessionRef ||
+        client?.suppressedAutoSelectRefs?.has(eligible[0]!.sessionRef) === true)
     ) {
       return Object.freeze({ kind: "none" });
     }
@@ -1535,12 +1560,16 @@ export class ToolDispatcher {
     this.#assertRequestAuthorized(clientId, client, signal);
     const configuration = await this.#resolveLaunchConfiguration(input, signal);
     this.#assertRequestAuthorized(clientId, client, signal);
-    const reusable = this.#certainlyMatchingSessions(configuration);
-    if (reusable.length > 1) {
+    const matching = this.#classifyMatchingSessions(configuration);
+    if (
+      matching.attached.length > 1 ||
+      matching.starting.length > 1 ||
+      (matching.attached.length > 0 && matching.starting.length > 0)
+    ) {
       throw ambiguousSessionError();
     }
-    if (reusable.length === 1) {
-      const selection = reusable[0]!;
+    if (matching.attached.length === 1) {
+      const selection = matching.attached[0]!;
       const status = this.#attachedStatus(selection);
       this.#assertRequestAuthorized(clientId, client, signal);
       this.#rememberSelection(client, selection.sessionRef);
@@ -1548,6 +1577,23 @@ export class ToolDispatcher {
         ...status,
         reused: true,
       });
+    }
+    if (matching.starting.length === 1) {
+      emitDiagnostic(this.#diagnostics, "start_configuration.already_starting", {
+        sessionRef: matching.starting[0]!.sessionRef,
+        request: configuration.request,
+        explicitEndPoint: configuration.explicitEndPoint,
+      });
+      throw configurationStartInProgressError();
+    }
+
+    const configKey = configurationStartKey(configuration);
+    if (this.#inFlightConfigStarts.has(configKey)) {
+      emitDiagnostic(this.#diagnostics, "start_configuration.already_in_progress", {
+        request: configuration.request,
+        explicitEndPoint: configuration.explicitEndPoint,
+      });
+      throw configurationStartInProgressError();
     }
 
     const knownSessionRefs = new Set(
@@ -1561,23 +1607,18 @@ export class ToolDispatcher {
       timeoutMs: this.#sessionTrackTimeoutMs,
     });
     let observed: Promise<SessionSelection> | undefined;
+    let outcome = "error";
     try {
-      // The timeout covers tracker registration after VS Code accepts the
-      // configuration. preLaunchTask and other launch actions stay inside
-      // startDebugging and are not cut short by that timeout.
-      let started: boolean;
-      try {
-        started = await this.#invokeStartDebugging(
-          configuration.workspaceRoot,
-          configuration.name,
-        );
-      } catch (error) {
-        emitDiagnostic(this.#diagnostics, "start_configuration.start_error", {
-          elapsedMs: Math.max(0, this.#now() - startIssuedAt),
-          ...summarizeErrorForDiagnostics(error),
-        });
-        throw error;
-      }
+      // The timeout covers tracker registration and attach completion after
+      // VS Code accepts the configuration. External cancellation releases the
+      // attach queue immediately while keeping the configuration marked
+      // in-flight until VS Code's startDebugging promise settles.
+      const started = await this.#awaitStartDebugging(
+        configKey,
+        configuration,
+        startIssuedAt,
+        signal,
+      );
       emitDiagnostic(this.#diagnostics, "start_configuration.returned", {
         started: started === true,
         elapsedMs: Math.max(0, this.#now() - startIssuedAt),
@@ -1585,6 +1626,7 @@ export class ToolDispatcher {
       });
       this.#assertRequestAuthorized(clientId, client, signal);
       if (started !== true) {
+        outcome = "start_failed";
         throw configurationStartFailedError();
       }
       observed = this.#waitForStartedSession(configuration, knownSessionRefs, signal);
@@ -1592,16 +1634,26 @@ export class ToolDispatcher {
       const status = this.#attachedStatus(selection);
       this.#assertRequestAuthorized(clientId, client, signal);
       this.#rememberSelection(client, selection.sessionRef);
+      outcome = "matched";
       return Object.freeze({
         ...status,
         reused: false,
       });
     } catch (error) {
+      if (outcome === "error" && isStructuredToolError(error)) {
+        const structured = error as { readonly code: string };
+        outcome = structured.code.toLowerCase();
+      }
       this.#cancelSessionWaiters();
       if (observed !== undefined) {
         await observed.catch(() => undefined);
       }
       throw error;
+    } finally {
+      emitDiagnostic(this.#diagnostics, "start_configuration.queue_released", {
+        elapsedMs: Math.max(0, this.#now() - startIssuedAt),
+        outcome,
+      });
     }
   }
 
@@ -1649,13 +1701,20 @@ export class ToolDispatcher {
     return matches[0]!;
   }
 
-  #certainlyMatchingSessions(
+  #classifyMatchingSessions(
     configuration: UnityLaunchConfiguration,
-  ): readonly SessionSelection[] {
+  ): Readonly<{
+    attached: readonly SessionSelection[];
+    starting: readonly SessionSelection[];
+  }> {
     if (!configuration.explicitEndPoint || configuration.endPoint === undefined) {
-      return Object.freeze([]);
+      return Object.freeze({
+        attached: Object.freeze([]),
+        starting: Object.freeze([]),
+      });
     }
-    const matches: SessionSelection[] = [];
+    const attached: SessionSelection[] = [];
+    const starting: SessionSelection[] = [];
     for (const selection of this.#eligibleTrackedSessions()) {
       let session: vscode.DebugSession;
       try {
@@ -1663,11 +1722,20 @@ export class ToolDispatcher {
       } catch {
         continue;
       }
-      if (sessionMatchesConfiguration(session, configuration, true)) {
-        matches.push(selection);
+      if (!sessionMatchesConfiguration(session, configuration, true)) {
+        continue;
+      }
+      const phase = this.#currentState(session).phase;
+      if (isAttachedPhase(phase)) {
+        attached.push(selection);
+      } else if (phase === "starting") {
+        starting.push(selection);
       }
     }
-    return Object.freeze(matches);
+    return Object.freeze({
+      attached: Object.freeze(attached),
+      starting: Object.freeze(starting),
+    });
   }
 
   #waitForStartedSession(
@@ -1677,6 +1745,7 @@ export class ToolDispatcher {
   ): Promise<SessionSelection> {
     const waitStartedAt = this.#now();
     const reportedCandidates = new Set<string>();
+    const observedStartingRefs = new Set<string>();
     const promise = new Promise<SessionSelection>((resolve, reject) => {
       let settled = false;
       const finish = (settle: () => void): void => {
@@ -1691,13 +1760,20 @@ export class ToolDispatcher {
         settle();
       };
       const cancel = (): void => finish(() => reject(cancelledError()));
-      const onAbort = (): void => cancel();
+      const onAbort = (): void => {
+        emitDiagnostic(this.#diagnostics, "start_configuration.cancelled", {
+          stage: "wait_for_session",
+          elapsedMs: Math.max(0, this.#now() - waitStartedAt),
+        });
+        cancel();
+      };
       const evaluate = (): void => {
         try {
           const selection = this.#matchStartedSession(
             configuration,
             knownSessionRefs,
             reportedCandidates,
+            observedStartingRefs,
           );
           if (selection !== undefined) {
             emitDiagnostic(this.#diagnostics, "start_configuration.matched", {
@@ -1738,8 +1814,10 @@ export class ToolDispatcher {
     configuration: UnityLaunchConfiguration,
     knownSessionRefs: ReadonlySet<string>,
     reportedCandidates: Set<string>,
+    observedStartingRefs: Set<string>,
   ): SessionSelection | undefined {
     const matches: SessionSelection[] = [];
+    let liveNewMatchingCount = 0;
     for (const selection of this.#sessions.list()) {
       if (knownSessionRefs.has(selection.sessionRef)) {
         continue;
@@ -1750,7 +1828,8 @@ export class ToolDispatcher {
       } catch {
         continue;
       }
-      const matchResult = selection.tracked
+      const phase = this.#currentState(session).phase;
+      let matchResult = selection.tracked
         ? diagnoseConfigurationMatch(
           session,
           configuration,
@@ -1758,9 +1837,20 @@ export class ToolDispatcher {
         )
         : "not_tracked";
       if (matchResult === "matched") {
+        if (phase === "terminated") {
+          matchResult = "session_terminated";
+        } else if (phase === "starting" && configuration.request === "attach") {
+          observedStartingRefs.add(selection.sessionRef);
+          liveNewMatchingCount += 1;
+          matchResult = "session_starting";
+        } else {
+          liveNewMatchingCount += 1;
+        }
+      }
+      if (matchResult === "matched") {
         matches.push(selection);
       } else {
-        const key = `${selection.sessionRef}:${selection.tracked}:${matchResult}`;
+        const key = `${selection.sessionRef}:${selection.tracked}:${phase}:${matchResult}`;
         if (!reportedCandidates.has(key)) {
           reportedCandidates.add(key);
           this.#emitCandidateDiagnostic(
@@ -1770,6 +1860,7 @@ export class ToolDispatcher {
             configuration,
             false,
             matchResult,
+            phase,
           );
         }
       }
@@ -1777,7 +1868,16 @@ export class ToolDispatcher {
     if (matches.length > 1) {
       throw ambiguousSessionError();
     }
-    return matches[0];
+    if (matches.length === 1) {
+      return matches[0];
+    }
+    if (observedStartingRefs.size > 0 && liveNewMatchingCount === 0) {
+      emitDiagnostic(this.#diagnostics, "start_configuration.candidate_terminated", {
+        observedCount: observedStartingRefs.size,
+      });
+      throw configurationStartFailedError();
+    }
+    return undefined;
   }
 
   #logStartTimeoutDiagnostics(
@@ -1805,8 +1905,9 @@ export class ToolDispatcher {
       } catch {
         continue;
       }
+      const phase = this.#currentState(session).phase;
       const knownBeforeStart = knownSessionRefs.has(selection.sessionRef);
-      const matchResult = knownBeforeStart
+      let matchResult = knownBeforeStart
         ? "known_before_start"
         : !selection.tracked
         ? "not_tracked"
@@ -1815,6 +1916,13 @@ export class ToolDispatcher {
           configuration,
           configuration.explicitEndPoint,
         );
+      if (matchResult === "matched") {
+        if (phase === "terminated") {
+          matchResult = "session_terminated";
+        } else if (phase === "starting" && configuration.request === "attach") {
+          matchResult = "session_starting";
+        }
+      }
       this.#emitCandidateDiagnostic(
         "start_configuration.timeout_candidate",
         selection,
@@ -1822,6 +1930,7 @@ export class ToolDispatcher {
         configuration,
         knownBeforeStart,
         matchResult,
+        phase,
       );
     }
   }
@@ -1833,14 +1942,108 @@ export class ToolDispatcher {
     configuration: UnityLaunchConfiguration,
     knownBeforeStart: boolean,
     mismatch: string,
+    phase: DebugSessionState["phase"],
   ): void {
     emitDiagnostic(this.#diagnostics, event, {
       sessionRef: selection.sessionRef,
       tracked: selection.tracked,
+      phase,
       knownBeforeStart,
       mismatch,
       sessionNameMatches: session.name === configuration.name,
       ...sessionConfigurationSummary(session),
+    });
+  }
+
+  async #awaitStartDebugging(
+    configKey: string,
+    configuration: UnityLaunchConfiguration,
+    startIssuedAt: number,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (signal?.aborted === true) {
+      emitDiagnostic(this.#diagnostics, "start_configuration.cancelled", {
+        stage: "start_debugging",
+        elapsedMs: Math.max(0, this.#now() - startIssuedAt),
+      });
+      throw cancelledError();
+    }
+    const startPromise = this.#invokeStartDebugging(
+      configuration.workspaceRoot,
+      configuration.name,
+    );
+    let cancelled = false;
+    const trackedPromise = startPromise.then(
+      (started) => {
+        if (cancelled) {
+          emitDiagnostic(this.#diagnostics, "start_configuration.late_settled", {
+            started: started === true,
+            elapsedMs: Math.max(0, this.#now() - startIssuedAt),
+          });
+        }
+        return started;
+      },
+      (error: unknown) => {
+        emitDiagnostic(
+          this.#diagnostics,
+          cancelled ? "start_configuration.late_settled" : "start_configuration.start_error",
+          {
+            elapsedMs: Math.max(0, this.#now() - startIssuedAt),
+            ...summarizeErrorForDiagnostics(error),
+          },
+        );
+        throw error;
+      },
+    );
+    this.#inFlightConfigStarts.set(configKey, trackedPromise);
+    void trackedPromise.finally(() => {
+      if (this.#inFlightConfigStarts.get(configKey) === trackedPromise) {
+        this.#inFlightConfigStarts.delete(configKey);
+      }
+    }).catch(() => undefined);
+
+    if (signal === undefined) {
+      return await trackedPromise;
+    }
+
+    return await new Promise<boolean>((resolve, reject) => {
+      let settled = false;
+      const onAbort = (): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cancelled = true;
+        emitDiagnostic(this.#diagnostics, "start_configuration.cancelled", {
+          stage: "start_debugging",
+          elapsedMs: Math.max(0, this.#now() - startIssuedAt),
+        });
+        reject(cancelledError());
+      };
+      const cleanup = (): void => {
+        signal.removeEventListener("abort", onAbort);
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+      trackedPromise.then(
+        (started) => {
+          cleanup();
+          if (!settled) {
+            settled = true;
+            resolve(started);
+          }
+        },
+        (error: unknown) => {
+          cleanup();
+          if (!settled) {
+            settled = true;
+            reject(error);
+          }
+        },
+      );
     });
   }
 
@@ -1933,6 +2136,38 @@ export class ToolDispatcher {
   #rememberSelection(client: ClientState, sessionRef: string): void {
     client.selectionRef = sessionRef;
     client.releasedSessionRef = undefined;
+    client.suppressedAutoSelectRefs = undefined;
+  }
+
+  #suppressAutoSelect(
+    client: ClientState,
+    sessionRefs: readonly string[],
+  ): void {
+    if (sessionRefs.length === 0) {
+      return;
+    }
+    const suppressed = client.suppressedAutoSelectRefs ?? new Set<string>();
+    for (const ref of sessionRefs) {
+      suppressed.add(ref);
+    }
+    client.suppressedAutoSelectRefs = suppressed;
+  }
+
+  #pruneSuppressedAutoSelect(client: ClientState | undefined): void {
+    const suppressed = client?.suppressedAutoSelectRefs;
+    if (suppressed === undefined) {
+      return;
+    }
+    for (const ref of [...suppressed]) {
+      try {
+        this.#sessions.select(ref);
+      } catch {
+        suppressed.delete(ref);
+      }
+    }
+    if (suppressed.size === 0) {
+      client!.suppressedAutoSelectRefs = undefined;
+    }
   }
 
   #releaseSelection(client: ClientState, sessionRef: string): void {
@@ -2165,6 +2400,14 @@ function isStructuredToolError(error: unknown): boolean {
   } catch {
     return false;
   }
+}
+
+function isAttachedPhase(phase: DebugSessionState["phase"]): boolean {
+  return phase === "running" || phase === "stopped" || phase === "reloading";
+}
+
+function configurationStartKey(configuration: UnityLaunchConfiguration): string {
+  return `${canonicalPathKey(configuration.workspaceRoot)}\0${configuration.name}`;
 }
 
 function explicitEndpoint(value: unknown): string | undefined {

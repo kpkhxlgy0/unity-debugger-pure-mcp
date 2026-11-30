@@ -262,6 +262,16 @@ export function configurationStartFailedError(): StructuredToolError {
   });
 }
 
+export function configurationStartInProgressError(): StructuredToolError {
+  return Object.freeze({
+    code: "ATTACH_FAILED",
+    message: "A debug session for this configuration is already starting.",
+    retryable: true,
+    currentState: "starting",
+    action: "Wait for the in-progress debug session to finish starting or stop it before retrying.",
+  });
+}
+
 export function sessionTrackingTimeoutError(): StructuredToolError {
   return Object.freeze({
     code: "TIMEOUT",

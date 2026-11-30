@@ -428,7 +428,7 @@ describe("launch configuration tools", () => {
   });
 
   it("waits for delayed tracker registration and times out without selecting a session", async () => {
-    const { dispatcher, launchFiles, sessions, startDebugging, track } = harness({
+    const { dispatcher, launchFiles, sessions, states, startDebugging, track } = harness({
       roots: [firstRoot],
       sessionTrackTimeoutMs: 300,
     });
@@ -453,6 +453,7 @@ describe("launch configuration tools", () => {
     releaseStart!();
     await new Promise((resolve) => setImmediate(resolve));
     const selection = sessions.register(session, true)!;
+    states.set(session.id, state("running"));
     dispatcher.onSessionStateChanged(selection.sessionRef);
 
     await expect(pending).resolves.toMatchObject({
@@ -733,6 +734,7 @@ describe("launch configuration tools", () => {
       "start_configuration.candidate",
       "start_configuration.timeout",
       "start_configuration.timeout_candidate",
+      "start_configuration.queue_released",
     ]);
     expect(events[0]?.details).toMatchObject({
       request: "attach",
@@ -774,5 +776,277 @@ describe("launch configuration tools", () => {
     expect(formatted).not.toContain(endpoint);
     expect(formatted).not.toContain("SUPER_SECRET_TOKEN");
     expect(formatted).not.toContain(firstRoot);
+  });
+
+  it("distinguishes starting sessions from attached sessions without removing or duplicating them", async () => {
+    const events: Array<{ event: string; details?: DiagnosticFields }> = [];
+    const { dispatcher, launchFiles, sessions, states, startDebugging } = harness({
+      roots: [firstRoot],
+      sessionTrackTimeoutMs: 40,
+      onDiagnostic: (event, details) => events.push({ event, details }),
+    });
+    launchFiles.set(firstRoot, endpointLaunch());
+    const stuckSession = debugSession({
+      id: "stuck-starting-session",
+      name: configurationName,
+      configuration: configuration({ endPoint: endpoint }),
+    });
+    startDebugging.mockImplementationOnce(async () => {
+      const sel = sessions.register(stuckSession, true)!;
+      states.set(stuckSession.id, state("starting"));
+      dispatcher.onSessionStateChanged(sel.sessionRef);
+      return true;
+    });
+
+    // A session that remains in "starting" must time out rather than report attached.
+    await expect(dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-1")).rejects.toMatchObject({ code: "TIMEOUT" });
+    expect(events.some((entry) =>
+      entry.event === "start_configuration.timeout_candidate" &&
+      entry.details?.mismatch === "session_starting" &&
+      entry.details?.phase === "starting"
+    )).toBe(true);
+    // The starting session must remain visible in the registry (not arbitrarily deleted)
+    // and must NOT have been selected by client-1 on timeout.
+    const listed = await dispatcher.call("unity_debug_list_sessions", {}) as {
+      sessions: Array<{ sessionRef: string; state: string }>;
+    };
+    expect(listed.sessions).toHaveLength(1);
+    expect(listed.sessions[0]!.state).toBe("starting");
+
+    // Calling start_configuration again while the matching session is still "starting"
+    // must neither reuse it as success nor start a duplicate debug session.
+    await expect(dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-1")).rejects.toMatchObject({
+      code: "ATTACH_FAILED",
+      currentState: "starting",
+      retryable: true,
+    });
+    expect(startDebugging).toHaveBeenCalledTimes(1);
+
+    // Once that session actually transitions to "running", reuse succeeds cleanly.
+    states.set(stuckSession.id, state("running"));
+    dispatcher.onSessionStateChanged(listed.sessions[0]!.sessionRef);
+    await expect(dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-1")).resolves.toMatchObject({
+      reused: true,
+      state: "running",
+      session: { sessionRef: listed.sessions[0]!.sessionRef, tracked: true },
+    });
+    expect(startDebugging).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits until a newly started attach session leaves starting and fails promptly if it terminates", async () => {
+    const { dispatcher, launchFiles, sessions, states, startDebugging } = harness({
+      roots: [firstRoot],
+      sessionTrackTimeoutMs: 500,
+    });
+    launchFiles.set(firstRoot, endpointLaunch());
+
+    // Case 1: transitions starting -> running and then resolves.
+    const attaching = debugSession({
+      id: "attaching-session",
+      name: configurationName,
+      configuration: configuration({ endPoint: endpoint }),
+    });
+    let attachingRef = "";
+    startDebugging.mockImplementationOnce(async () => {
+      attachingRef = sessions.register(attaching, true)!.sessionRef;
+      states.set(attaching.id, state("starting"));
+      dispatcher.onSessionStateChanged(attachingRef);
+      return true;
+    });
+    const pendingAttach = dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-1");
+    let settled = false;
+    void pendingAttach.then(() => { settled = true; });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(settled).toBe(false);
+
+    states.set(attaching.id, state("running"));
+    dispatcher.onSessionStateChanged(attachingRef);
+    await expect(pendingAttach).resolves.toMatchObject({
+      reused: false,
+      state: "running",
+      session: { sessionRef: attachingRef, tracked: true },
+    });
+
+    // Clean up first session, then test Case 2: starting session dies before attach completes.
+    sessions.remove(attaching);
+    dispatcher.onSessionStateChanged(attachingRef);
+
+    const dying = debugSession({
+      id: "dying-starting-session",
+      name: configurationName,
+      configuration: configuration({ endPoint: endpoint }),
+    });
+    let dyingRef = "";
+    startDebugging.mockImplementationOnce(async () => {
+      dyingRef = sessions.register(dying, true)!.sessionRef;
+      states.set(dying.id, state("starting"));
+      dispatcher.onSessionStateChanged(dyingRef);
+      return true;
+    });
+    const pendingDying = dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-2");
+    await vi.waitFor(() => expect(dyingRef).not.toBe(""));
+    sessions.remove(dying);
+    dispatcher.onSessionStateChanged(dyingRef);
+
+    await expect(pendingDying).rejects.toMatchObject({ code: "ATTACH_FAILED" });
+  });
+
+  it("releases the attach queue on external cancel while preventing duplicate starts of the same configuration", async () => {
+    const events: Array<{ event: string; details?: DiagnosticFields }> = [];
+    const { dispatcher, launchFiles, startAttach, startDebugging, track } = harness({
+      roots: [firstRoot],
+      onDiagnostic: (event, details) => events.push({ event, details }),
+    });
+    launchFiles.set(firstRoot, launchDocument([
+      configuration({ name: "NoEndpoint Config" }),
+      configuration({ name: "Other Config", endPoint: otherEndpoint }),
+    ]));
+
+    let releaseFirstStart: ((value: boolean) => void) | undefined;
+    startDebugging.mockImplementationOnce(() => new Promise<boolean>((resolve) => {
+      releaseFirstStart = resolve;
+    }));
+    const controller = new AbortController();
+    const firstCall = dispatcher.call("unity_debug_start_configuration", {
+      name: "NoEndpoint Config",
+    }, "client-1", controller.signal);
+
+    await vi.waitFor(() => expect(releaseFirstStart).toEqual(expect.any(Function)));
+    // Abort BEFORE startDebugging settles (simulating external MCP -32001 timeout).
+    controller.abort();
+    await expect(firstCall).rejects.toMatchObject({ code: "CANCELLED" });
+    expect(events.some((entry) =>
+      entry.event === "start_configuration.cancelled" &&
+      entry.details?.stage === "start_debugging"
+    )).toBe(true);
+    expect(events.some((entry) =>
+      entry.event === "start_configuration.queue_released" &&
+      entry.details?.outcome === "cancelled"
+    )).toBe(true);
+
+    // Same configuration (even without explicitEndPoint) must NOT invoke startDebugging a second time
+    // while the previous startDebugging promise is still in flight.
+    await expect(dispatcher.call("unity_debug_start_configuration", {
+      name: "NoEndpoint Config",
+    }, "client-2")).rejects.toMatchObject({
+      code: "ATTACH_FAILED",
+      currentState: "starting",
+    });
+    expect(startDebugging).toHaveBeenCalledTimes(1);
+
+    // A DIFFERENT configuration or target attach MUST NOT be deadlocked on the attach queue.
+    startDebugging.mockImplementationOnce(async () => {
+      track(debugSession({
+        id: "other-config-session",
+        name: "Other Config",
+        configuration: configuration({ name: "Other Config", endPoint: otherEndpoint }),
+      }));
+      return true;
+    });
+    await expect(dispatcher.call("unity_debug_start_configuration", {
+      name: "Other Config",
+    }, "client-3")).resolves.toMatchObject({
+      reused: false,
+      session: { tracked: true },
+    });
+    expect(startDebugging).toHaveBeenCalledTimes(2);
+    expect(startAttach).not.toHaveBeenCalled();
+
+    // Once the cancelled startDebugging finally settles, late settlement is logged and retry works.
+    releaseFirstStart!(false);
+    await vi.waitFor(() => expect(events.some((entry) =>
+      entry.event === "start_configuration.late_settled"
+    )).toBe(true));
+
+    startDebugging.mockImplementationOnce(async () => {
+      track(debugSession({
+        id: "retried-no-endpoint",
+        name: "NoEndpoint Config",
+        configuration: configuration({ name: "NoEndpoint Config" }),
+      }));
+      return true;
+    });
+    await expect(dispatcher.call("unity_debug_start_configuration", {
+      name: "NoEndpoint Config",
+    }, "client-2")).resolves.toMatchObject({
+      reused: false,
+      session: { tracked: true },
+    });
+  });
+
+  it("does not implicitly switch to a surviving sibling session when the selected session terminates", async () => {
+    const continueA = vi.fn(async () => ({}));
+    const continueB = vi.fn(async () => ({}));
+    const { dispatcher, sessions, track } = harness({ roots: [firstRoot] });
+    const sessionA = debugSession({
+      id: "multi-a",
+      name: "Session A",
+      customRequest: continueA,
+    });
+    const sessionB = debugSession({
+      id: "multi-b",
+      name: "Session B",
+      customRequest: continueB,
+    });
+    const selA = track(sessionA);
+    const selB = track(sessionB);
+
+    await dispatcher.call("unity_debug_select_session", {
+      sessionRef: selA.sessionRef,
+    }, "client-1");
+
+    // Terminate A while B is still alive.
+    sessions.remove(sessionA);
+    dispatcher.onSessionStateChanged(selA.sessionRef);
+
+    // First control call fails with NOT_ATTACHED (stale selection) and never touches B.
+    await expect(dispatcher.call("unity_debug_continue", {}, "client-1")).rejects.toMatchObject({
+      code: "NOT_ATTACHED",
+    });
+    expect(continueB).not.toHaveBeenCalled();
+
+    // Checking status also stays not-attached instead of jumping to B.
+    await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toEqual({
+      session: null,
+      state: "not-attached",
+      eventSequence: 0,
+    });
+
+    // Subsequent control call STILL refuses to implicitly target surviving sibling B.
+    await expect(dispatcher.call("unity_debug_continue", {}, "client-1")).rejects.toMatchObject({
+      code: "NOT_ATTACHED",
+    });
+    expect(continueB).not.toHaveBeenCalled();
+
+    // Explicit selection of B works as expected.
+    await expect(dispatcher.call("unity_debug_select_session", {
+      sessionRef: selB.sessionRef,
+    }, "client-1")).resolves.toMatchObject({
+      session: { sessionRef: selB.sessionRef, tracked: true },
+    });
+
+    // Contrast: when B also terminates (0 surviving siblings) and a brand-new session C starts,
+    // client-1 can auto-select C normally.
+    sessions.remove(sessionB);
+    dispatcher.onSessionStateChanged(selB.sessionRef);
+    await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toEqual({
+      session: null,
+      state: "not-attached",
+      eventSequence: 0,
+    });
+    const selC = track(debugSession({ id: "fresh-c", name: "Session C" }));
+    await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toMatchObject({
+      session: { sessionRef: selC.sessionRef, tracked: true },
+    });
   });
 });
