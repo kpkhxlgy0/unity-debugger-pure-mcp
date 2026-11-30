@@ -1508,18 +1508,178 @@ describe("launch configuration tools", () => {
       session: { sessionRef: selB.sessionRef, tracked: true },
     });
 
-    // Contrast: when B also terminates (0 surviving siblings) and a brand-new session C starts,
-    // client-1 can auto-select C normally.
+    // Contrast: when B also terminates (0 surviving siblings) and a brand-new session C starts
+    // without any intervening status call, client-1 auto-selects C immediately on control or status.
     sessions.remove(sessionB);
     dispatcher.onSessionStateChanged(selB.sessionRef);
+    const selC = track(debugSession({ id: "fresh-c", name: "Session C" }));
+    await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toMatchObject({
+      session: { sessionRef: selC.sessionRef, tracked: true },
+    });
+  });
+
+  it("auto-selects a newly registered sole session immediately after the selected session terminates and across repeated reconnects", async () => {
+    const events: Array<{ event: string; details?: DiagnosticFields }> = [];
+    const { dispatcher, sessions, states, track } = harness({
+      roots: [firstRoot],
+      onDiagnostic: (event, details) => events.push({ event, details }),
+    });
+
+    for (let cycle = 1; cycle <= 3; cycle += 1) {
+      const pauseMock = vi.fn(async (command: string) =>
+        command === "threads"
+          ? { threads: [{ id: cycle, name: `Main #${cycle}` }] }
+          : undefined
+      );
+      const currentSession = debugSession({
+        id: `reconnect-session-${cycle}`,
+        name: "Attach to RimWorld",
+        customRequest: pauseMock,
+      });
+      const selection = track(currentSession);
+      states.set(currentSession.id, state("running"));
+      dispatcher.onSessionStateChanged(selection.sessionRef);
+
+      // Without any intermediate status or select_session call, pause auto-selects the new sole session.
+      await expect(dispatcher.call("unity_debug_pause", {}, "client-1")).resolves.toMatchObject({
+        sessionRef: selection.sessionRef,
+        state: "running",
+        transitioning: true,
+      });
+      expect(pauseMock).toHaveBeenCalledWith("pause", { threadId: cycle });
+
+      // Status also reflects the newly auto-selected session.
+      await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toMatchObject({
+        session: { sessionRef: selection.sessionRef, tracked: true },
+        state: "running",
+      });
+
+      // IDE disconnects / terminates the session before the next F5 reconnect.
+      states.set(currentSession.id, state("terminated"));
+      dispatcher.onSessionStateChanged(selection.sessionRef);
+      sessions.remove(currentSession);
+      dispatcher.onSessionStateChanged(selection.sessionRef);
+    }
+
+    expect(events.filter((entry) => entry.event === "selection.auto_selected")).toHaveLength(3);
+    expect(events.filter((entry) =>
+      entry.event === "selection.detached_on_termination" &&
+      entry.details?.reason === "sole_session_terminated" &&
+      entry.details?.suppressedCount === 0
+    )).toHaveLength(3);
+    expect(events.some((entry) => entry.event === "selection.auto_select_blocked")).toBe(false);
+  });
+
+  it("does not suppress a replacement session that registers while the previous sole session is finalizing termination", async () => {
+    const events: Array<{ event: string; details?: DiagnosticFields }> = [];
+    const { dispatcher, sessions, states, track } = harness({
+      roots: [firstRoot],
+      onDiagnostic: (event, details) => events.push({ event, details }),
+    });
+
+    const firstSession = debugSession({ id: "race-old-session", name: "Attach to RimWorld" });
+    const firstSel = track(firstSession);
+    states.set(firstSession.id, state("running"));
+    dispatcher.onSessionStateChanged(firstSel.sessionRef);
+    await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toMatchObject({
+      session: { sessionRef: firstSel.sessionRef, tracked: true },
+    });
+
+    // Old session enters terminated phase while it is still the sole live session.
+    states.set(firstSession.id, state("terminated"));
+    dispatcher.onSessionStateChanged(firstSel.sessionRef);
+
+    // New session registers BEFORE the old session's microtask removal runs.
+    const nextPause = vi.fn(async (command: string) =>
+      command === "threads" ? { threads: [{ id: 1, name: "Thread #1" }] } : undefined
+    );
+    const secondSession = debugSession({
+      id: "race-new-session",
+      name: "Attach to RimWorld",
+      customRequest: nextPause,
+    });
+    const secondSel = track(secondSession);
+    states.set(secondSession.id, state("running"));
+    dispatcher.onSessionStateChanged(secondSel.sessionRef);
+
+    // Now the old session is actually removed from SessionRegistry.
+    sessions.remove(firstSession);
+    dispatcher.onSessionStateChanged(firstSel.sessionRef);
+
+    // New session must NOT be falsely suppressed as a surviving sibling of the old session.
+    await expect(dispatcher.call("unity_debug_pause", {}, "client-1")).resolves.toMatchObject({
+      sessionRef: secondSel.sessionRef,
+      state: "running",
+      transitioning: true,
+    });
+    expect(nextPause).toHaveBeenCalledWith("pause", { threadId: 1 });
+    expect(events.some((entry) =>
+      entry.event === "selection.detached_on_termination" &&
+      entry.details?.sessionRef === firstSel.sessionRef &&
+      entry.details?.suppressedCount === 0
+    )).toBe(true);
+  });
+
+  it("keeps explicit MCP disconnect suppression distinct from termination cleanup and emits diagnostics", async () => {
+    const events: Array<{ event: string; details?: DiagnosticFields }> = [];
+    const { dispatcher, sessions, states, track } = harness({
+      roots: [firstRoot],
+      onDiagnostic: (event, details) => events.push({ event, details }),
+    });
+
+    const firstSession = debugSession({ id: "explicit-disconnect-a", name: "Attach to RimWorld" });
+    const firstSel = track(firstSession);
+    states.set(firstSession.id, state("running"));
+    dispatcher.onSessionStateChanged(firstSel.sessionRef);
+    await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toMatchObject({
+      session: { sessionRef: firstSel.sessionRef, tracked: true },
+    });
+
+    // Explicit MCP disconnect suppresses auto-select while the same session stays alive.
+    await expect(dispatcher.call("unity_debug_disconnect", {}, "client-1")).resolves.toEqual({
+      sessionRef: firstSel.sessionRef,
+      terminated: false,
+    });
     await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toEqual({
       session: null,
       state: "not-attached",
       eventSequence: 0,
     });
-    const selC = track(debugSession({ id: "fresh-c", name: "Session C" }));
-    await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toMatchObject({
-      session: { sessionRef: selC.sessionRef, tracked: true },
+    await expect(dispatcher.call("unity_debug_pause", {}, "client-1")).rejects.toMatchObject({
+      code: "NOT_ATTACHED",
     });
+
+    // Explicit select_session still works cleanly.
+    await expect(dispatcher.call("unity_debug_select_session", {
+      sessionRef: firstSel.sessionRef,
+    }, "client-1")).resolves.toMatchObject({
+      session: { sessionRef: firstSel.sessionRef, tracked: true },
+    });
+
+    // Disconnect again, then terminate the released session and start a fresh one.
+    await dispatcher.call("unity_debug_disconnect", {}, "client-1");
+    sessions.remove(firstSession);
+    dispatcher.onSessionStateChanged(firstSel.sessionRef);
+
+    const secondSession = debugSession({ id: "explicit-disconnect-b", name: "Attach to RimWorld" });
+    const secondSel = track(secondSession);
+    states.set(secondSession.id, state("running"));
+    dispatcher.onSessionStateChanged(secondSel.sessionRef);
+    await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toMatchObject({
+      session: { sessionRef: secondSel.sessionRef, tracked: true },
+      state: "running",
+    });
+
+    expect(events.some((entry) =>
+      entry.event === "selection.released" && entry.details?.sessionRef === firstSel.sessionRef
+    )).toBe(true);
+    expect(events.some((entry) =>
+      entry.event === "selection.auto_select_blocked" &&
+      entry.details?.sessionRef === firstSel.sessionRef &&
+      entry.details?.reason === "explicitly_released"
+    )).toBe(true);
+    expect(events.some((entry) =>
+      entry.event === "selection.release_cleared" && entry.details?.sessionRef === firstSel.sessionRef
+    )).toBe(true);
   });
 });

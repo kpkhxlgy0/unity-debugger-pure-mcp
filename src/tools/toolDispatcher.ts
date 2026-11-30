@@ -253,6 +253,7 @@ export class ToolDispatcher {
     string,
     StartedConfigurationProvenance
   >();
+  readonly #siblingsAtTermination = new Map<string, ReadonlySet<string>>();
   readonly #observedStates = new Map<string, ObservedSessionState>();
   readonly #controlTransitions = new Map<string, ControlTransition>();
 
@@ -459,7 +460,11 @@ export class ToolDispatcher {
     try {
       const selection = this.#sessions.select(sessionRef);
       const session = this.#sessions.resolveDebugSession(selection);
-      this.#syncState(selection.sessionRef, this.#currentState(session));
+      const state = this.#currentState(session);
+      this.#syncState(selection.sessionRef, state);
+      if (state.phase === "terminated") {
+        this.#recordSiblingsAtTermination(selection.sessionRef);
+      }
     } catch {
       this.#cleanupSessionRuntime(sessionRef);
     } finally {
@@ -1388,22 +1393,82 @@ export class ToolDispatcher {
   }
 
   #cleanupSessionRuntime(sessionRef: string): void {
-    const survivingRefs = this.#sessions.list()
-      .map((selection) => selection.sessionRef)
-      .filter((candidate) => candidate !== sessionRef);
+    const liveOtherRefs = this.#liveNonTerminatedSessionRefsExcluding(sessionRef);
+    const recordedSiblings = this.#siblingsAtTermination.get(sessionRef);
+    this.#siblingsAtTermination.delete(sessionRef);
+    const survivingRefs = recordedSiblings === undefined
+      ? liveOtherRefs
+      : liveOtherRefs.filter((candidate) => recordedSiblings.has(candidate));
     for (const client of this.#clients.values()) {
-      if (client.selectionRef === sessionRef && survivingRefs.length > 0) {
-        this.#suppressAutoSelect(client, survivingRefs);
+      if (client.selectionRef === sessionRef) {
+        client.selectionRef = undefined;
+        if (survivingRefs.length > 0) {
+          this.#suppressAutoSelect(client, survivingRefs);
+          emitDiagnostic(this.#diagnostics, "selection.detached_on_termination", {
+            sessionRef,
+            survivingSiblingCount: survivingRefs.length,
+            suppressedCount: survivingRefs.length,
+            reason: "surviving_siblings_suppressed",
+          });
+        } else {
+          emitDiagnostic(this.#diagnostics, "selection.detached_on_termination", {
+            sessionRef,
+            survivingSiblingCount: 0,
+            suppressedCount: 0,
+            reason: "sole_session_terminated",
+          });
+        }
       }
-      client.suppressedAutoSelectRefs?.delete(sessionRef);
-      if (client.suppressedAutoSelectRefs?.size === 0) {
-        client.suppressedAutoSelectRefs = undefined;
+      if (client.suppressedAutoSelectRefs?.delete(sessionRef) === true) {
+        if (client.suppressedAutoSelectRefs.size === 0) {
+          client.suppressedAutoSelectRefs = undefined;
+        }
+        emitDiagnostic(this.#diagnostics, "selection.suppression_pruned", {
+          sessionRef,
+          remainingSuppressedCount: client.suppressedAutoSelectRefs?.size ?? 0,
+        });
+      }
+      if (client.releasedSessionRef === sessionRef) {
+        client.releasedSessionRef = undefined;
+        emitDiagnostic(this.#diagnostics, "selection.release_cleared", {
+          sessionRef,
+        });
       }
     }
     this.#references.invalidate(sessionRef);
     this.#observedStates.delete(sessionRef);
     this.#controlTransitions.delete(sessionRef);
     this.#startedConfigurationBySessionRef.delete(sessionRef);
+  }
+
+  #recordSiblingsAtTermination(sessionRef: string): void {
+    if (this.#siblingsAtTermination.has(sessionRef)) {
+      return;
+    }
+    this.#siblingsAtTermination.set(
+      sessionRef,
+      new Set(this.#liveNonTerminatedSessionRefsExcluding(sessionRef)),
+    );
+  }
+
+  #liveNonTerminatedSessionRefsExcluding(excludedRef: string): string[] {
+    const result: string[] = [];
+    for (const selection of this.#sessions.list()) {
+      if (selection.sessionRef === excludedRef) {
+        continue;
+      }
+      let session: vscode.DebugSession;
+      try {
+        session = this.#sessions.resolveDebugSession(selection);
+      } catch {
+        continue;
+      }
+      if (this.#currentState(session).phase === "terminated") {
+        continue;
+      }
+      result.push(selection.sessionRef);
+    }
+    return result;
   }
 
   #resultMetadata(
@@ -1672,13 +1737,20 @@ export class ToolDispatcher {
           selection: this.#sessions.select(cachedRef),
         });
       } catch (error) {
-        const survivingRefs = this.#sessions.list()
-          .map((selection) => selection.sessionRef)
-          .filter((candidate) => candidate !== cachedRef);
+        const liveOtherRefs = this.#liveNonTerminatedSessionRefsExcluding(cachedRef);
+        const recordedSiblings = this.#siblingsAtTermination.get(cachedRef);
+        this.#siblingsAtTermination.delete(cachedRef);
+        const survivingRefs = recordedSiblings === undefined
+          ? liveOtherRefs
+          : liveOtherRefs.filter((candidate) => recordedSiblings.has(candidate));
         if (survivingRefs.length > 0) {
           this.#suppressAutoSelect(client, survivingRefs);
         }
         client.selectionRef = undefined;
+        emitDiagnostic(this.#diagnostics, "selection.stale_cleared", {
+          sessionRef: cachedRef,
+          suppressedCount: survivingRefs.length,
+        });
         return Object.freeze({ kind: "stale", error });
       }
     }
@@ -1686,19 +1758,33 @@ export class ToolDispatcher {
     this.#forgetReleasedSession(client);
     this.#pruneSuppressedAutoSelect(client);
     const eligible = this.#eligibleTrackedSessions();
-    if (
-      eligible.length === 1 &&
-      (client?.releasedSessionRef === eligible[0]?.sessionRef ||
-        client?.suppressedAutoSelectRefs?.has(eligible[0]!.sessionRef) === true)
-    ) {
-      return Object.freeze({ kind: "none" });
-    }
     if (eligible.length === 1) {
-      const selection = eligible[0]!;
-      this.#rememberSelection(this.#clientState(clientId), selection.sessionRef);
-      return Object.freeze({ kind: "selected", selection });
+      const sole = eligible[0]!;
+      if (client?.releasedSessionRef === sole.sessionRef) {
+        emitDiagnostic(this.#diagnostics, "selection.auto_select_blocked", {
+          sessionRef: sole.sessionRef,
+          reason: "explicitly_released",
+        });
+        return Object.freeze({ kind: "none" });
+      }
+      if (client?.suppressedAutoSelectRefs?.has(sole.sessionRef) === true) {
+        emitDiagnostic(this.#diagnostics, "selection.auto_select_blocked", {
+          sessionRef: sole.sessionRef,
+          reason: "suppressed_surviving_sibling",
+        });
+        return Object.freeze({ kind: "none" });
+      }
+      this.#rememberSelection(this.#clientState(clientId), sole.sessionRef);
+      emitDiagnostic(this.#diagnostics, "selection.auto_selected", {
+        sessionRef: sole.sessionRef,
+      });
+      return Object.freeze({ kind: "selected", selection: sole });
     }
     if (eligible.length > 1) {
+      emitDiagnostic(this.#diagnostics, "selection.auto_select_blocked", {
+        eligibleCount: eligible.length,
+        reason: "multiple_eligible_sessions",
+      });
       return Object.freeze({ kind: "ambiguous" });
     }
     return Object.freeze({ kind: "none" });
@@ -2494,6 +2580,9 @@ export class ToolDispatcher {
     if (client.selectionRef === sessionRef) {
       client.selectionRef = undefined;
       client.releasedSessionRef = sessionRef;
+      emitDiagnostic(this.#diagnostics, "selection.released", {
+        sessionRef,
+      });
     }
   }
 

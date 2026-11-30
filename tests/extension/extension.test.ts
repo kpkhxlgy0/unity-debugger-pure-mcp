@@ -787,6 +787,7 @@ describe("MCP companion extension composition", () => {
       "session.tracker_registered",
       "dap.lifecycle_response",
       "dap.stopped_event",
+      "selection.auto_selected",
       "control.thread_lookup",
       "control.request",
       "adapter.control_response_failed",
@@ -930,6 +931,61 @@ describe("MCP companion extension composition", () => {
       entry.details?.threadId === 1 &&
       entry.details?.threadSource === "threads_fallback"
     )).toBe(true);
+
+    await runtime.dispose();
+  });
+
+  it("auto-selects a newly F5-reconnected sole session after IDE disconnect without an intervening status call", async () => {
+    const first = session("ide-first-session");
+    first.customRequest.mockImplementation(async (command: string) =>
+      command === "threads" ? { threads: [{ id: 1, name: "Thread #1" }] } : {}
+    );
+    const second = session("ide-reconnected-session");
+    second.customRequest.mockImplementation(async (command: string) =>
+      command === "threads" ? { threads: [{ id: 2, name: "Thread #2" }] } : {}
+    );
+
+    const setup = harness();
+    const runtime = await activateWithDependencies(setup.context, setup.boundary);
+    const bridge = setup.bridge();
+
+    // 1. First F5 session attaches and is auto-selected.
+    setup.listeners.start?.(first as unknown as vscode.DebugSession);
+    const firstTracker = await setup.listeners.tracker!.createDebugAdapterTracker(
+      first as unknown as vscode.DebugSession,
+    );
+    firstTracker!.onDidSendMessage?.({ type: "response", command: "attach", success: true });
+    const firstStatus = await request(bridge, "unity_debug_status", {}) as {
+      session: { sessionRef: string };
+      state: string;
+    };
+    expect(firstStatus.state).toBe("running");
+
+    // 2. IDE disconnects first session, then user immediately presses F5 for a new session.
+    setup.listeners.terminate?.(first as unknown as vscode.DebugSession);
+    await Promise.resolve();
+
+    setup.listeners.start?.(second as unknown as vscode.DebugSession);
+    const secondTracker = await setup.listeners.tracker!.createDebugAdapterTracker(
+      second as unknown as vscode.DebugSession,
+    );
+    secondTracker!.onDidSendMessage?.({ type: "response", command: "attach", success: true });
+
+    // 3. First MCP tool call after reconnect is pause({}) directly (no status/select_session first).
+    const paused = await request(bridge, "unity_debug_pause", {}) as {
+      sessionRef: string;
+      state: string;
+      transitioning: boolean;
+    };
+    expect(paused.sessionRef).not.toBe(firstStatus.session.sessionRef);
+    expect(paused.state).toBe("running");
+    expect(paused.transitioning).toBe(true);
+    expect(second.customRequest).toHaveBeenCalledWith("pause", { threadId: 2 });
+
+    await expect(request(bridge, "unity_debug_status", {})).resolves.toMatchObject({
+      session: { sessionRef: paused.sessionRef, tracked: true },
+      state: "running",
+    });
 
     await runtime.dispose();
   });
