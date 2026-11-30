@@ -63,13 +63,138 @@ export function ambiguousBridgeError(): StructuredToolError {
 }
 
 export function cancelledError(): StructuredToolError {
-  return {
+  return Object.freeze({
     code: "CANCELLED",
     message: "The debugger request was cancelled.",
     retryable: true,
     currentState: "unchanged",
     action: "Retry the request if it is still needed.",
-  };
+  });
+}
+
+export function uncertainMutationCancelledError(): StructuredToolError {
+  return Object.freeze({
+    code: "CANCELLED",
+    message: "The debugger request was cancelled after it was sent to the adapter, so its execution outcome is uncertain.",
+    retryable: false,
+    currentState: "uncertain_after_cancel",
+    action: "Check debugger status and disconnect with terminateSession: true before retrying instead of repeating the operation automatically.",
+  });
+}
+
+export function dapReadTimeoutError(): StructuredToolError {
+  return Object.freeze({
+    code: "TIMEOUT",
+    message: "The debugger read request timed out while waiting for the debug adapter.",
+    retryable: true,
+    currentState: "adapter_unresponsive",
+    action: "Wait briefly and check debugger status before retrying, or disconnect with terminateSession: true if the adapter remains unresponsive.",
+  });
+}
+
+export function dapMutationTimeoutError(): StructuredToolError {
+  return Object.freeze({
+    code: "TIMEOUT",
+    message: "The debugger state-changing request timed out after it was sent to the adapter, so its execution outcome is uncertain.",
+    retryable: false,
+    currentState: "uncertain_after_timeout",
+    action: "Do not automatically retry; check debugger status and disconnect with terminateSession: true before starting a new session.",
+  });
+}
+
+export function dapQueueTimeoutError(): StructuredToolError {
+  return Object.freeze({
+    code: "TIMEOUT",
+    message: "The debugger request timed out before it could be sent to the debug adapter.",
+    retryable: true,
+    currentState: "queue_timeout",
+    action: "Check debugger status before retrying the request.",
+  });
+}
+
+export function sessionReadInFlightError(): StructuredToolError {
+  return Object.freeze({
+    code: "TIMEOUT",
+    message: "The debug adapter still has an unanswered read request in flight for this session.",
+    retryable: true,
+    currentState: "adapter_unresponsive",
+    action: "Wait for the in-flight request to settle or disconnect with terminateSession: true to reset the session.",
+  });
+}
+
+export function sessionMutationUncertainError(): StructuredToolError {
+  return Object.freeze({
+    code: "DAP_FAILURE",
+    message: "This debug session is isolated because an earlier state-changing request timed out or was cancelled after dispatch.",
+    retryable: false,
+    currentState: "uncertain_after_timeout",
+    action: "Disconnect this session with terminateSession: true and start a new session before issuing further debugger commands.",
+  });
+}
+
+export function sessionTerminatingError(): StructuredToolError {
+  return Object.freeze({
+    code: "DAP_FAILURE",
+    message: "This debug session is currently terminating.",
+    retryable: true,
+    currentState: "terminating",
+    action: "Wait for the in-progress session termination to complete before issuing further commands.",
+  });
+}
+
+export function stopDebuggingTimeoutError(): StructuredToolError {
+  return Object.freeze({
+    code: "TIMEOUT",
+    message: "The session disconnect request timed out before VS Code confirmed termination.",
+    retryable: true,
+    currentState: "terminating_unconfirmed",
+    action: "Do not assume the session terminated; check debugger status or stop the session in VS Code.",
+  });
+}
+
+export function stopDebuggingCancelledError(): StructuredToolError {
+  return Object.freeze({
+    code: "CANCELLED",
+    message: "The session disconnect request was cancelled after termination was requested, so termination is not confirmed.",
+    retryable: false,
+    currentState: "terminating_unconfirmed",
+    action: "Check debugger status before retrying instead of assuming the session terminated.",
+  });
+}
+
+export type SessionIsolationKind =
+  | "read_in_flight"
+  | "mutation_uncertain"
+  | "terminating";
+
+export function isolatedExistingSessionError(
+  kind: SessionIsolationKind,
+): StructuredToolError {
+  if (kind === "read_in_flight") {
+    return Object.freeze({
+      code: "TIMEOUT",
+      message: "A matching debug session already exists, but it is isolated because an adapter read request is still in flight.",
+      retryable: true,
+      currentState: "adapter_unresponsive",
+      action: "Wait for the in-flight read to settle or explicitly disconnect the existing session with terminateSession: true before starting again.",
+    });
+  }
+  if (kind === "terminating") {
+    return Object.freeze({
+      code: "DAP_FAILURE",
+      message: "A matching debug session is currently terminating.",
+      retryable: true,
+      currentState: "terminating",
+      action: "Wait for the existing session to finish terminating before starting again.",
+    });
+  }
+  return Object.freeze({
+    code: "DAP_FAILURE",
+    message: "A matching debug session already exists, but it is isolated after an uncertain state-changing request.",
+    retryable: false,
+    currentState: "uncertain_after_timeout",
+    action: "Explicitly disconnect the isolated session with terminateSession: true before starting a new session.",
+  });
 }
 
 export function dapFailureError(): StructuredToolError {

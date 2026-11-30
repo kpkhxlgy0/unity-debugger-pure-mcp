@@ -321,4 +321,62 @@ describe("BridgeClient", () => {
     await expect(client.callTool("unity_debug_status", {})).resolves.toEqual({ ordinal: 1 });
     await expect(client.callTool("unity_debug_status", {})).resolves.toEqual({ ordinal: 2 });
   });
+
+  it("marks post-send cancellation of state-changing tools as non-retryable while keeping pre-send and read-only cancellations retryable", async () => {
+    let entered!: () => void;
+    let enteredPromise = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const { descriptor } = await startHost(async () => {
+      entered();
+      return new Promise(() => undefined);
+    });
+    const client = await connect(descriptor);
+
+    // Pre-send cancellation of a state-changing tool remains retryable.
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(
+      client.callTool("unity_debug_continue", {}, preAborted.signal),
+    ).rejects.toMatchObject({
+      detail: { code: "CANCELLED", retryable: true, currentState: "unchanged" },
+    });
+
+    // Post-send cancellation of a state-changing DAP tool is non-retryable.
+    const mutationController = new AbortController();
+    const pendingContinue = client.callTool(
+      "unity_debug_continue",
+      {},
+      mutationController.signal,
+    );
+    await enteredPromise;
+    mutationController.abort();
+    await expect(pendingContinue).rejects.toMatchObject({
+      detail: {
+        code: "CANCELLED",
+        retryable: false,
+        currentState: "uncertain_after_cancel",
+      },
+    });
+
+    // Post-send cancellation of disconnect(terminateSession: true) is non-retryable.
+    enteredPromise = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const disconnectController = new AbortController();
+    const pendingTerminate = client.callTool(
+      "unity_debug_disconnect",
+      { terminateSession: true },
+      disconnectController.signal,
+    );
+    await enteredPromise;
+    disconnectController.abort();
+    await expect(pendingTerminate).rejects.toMatchObject({
+      detail: {
+        code: "CANCELLED",
+        retryable: false,
+        currentState: "terminating_unconfirmed",
+      },
+    });
+  });
 });

@@ -2,7 +2,11 @@ import path from "node:path";
 import { vi } from "vitest";
 import type * as vscode from "vscode";
 
-import { SessionCommandQueue } from "../../src/debug/commandQueue.js";
+import {
+  SessionCommandQueue,
+  type QueueEnqueueOptions,
+} from "../../src/debug/commandQueue.js";
+import type { DapGateway } from "../../src/debug/dapGateway.js";
 import type { DiagnosticSink } from "../../src/debug/diagnostics.js";
 import { EventBuffer } from "../../src/debug/eventBuffer.js";
 import { ReferenceStore } from "../../src/debug/referenceStore.js";
@@ -19,14 +23,22 @@ export class CountingQueue extends SessionCommandQueue {
   public reads = 0;
   public writes = 0;
 
-  public override read<T>(sessionId: string, operation: () => T | PromiseLike<T>): Promise<T> {
+  public override read<T>(
+    sessionId: string,
+    operation: () => T | PromiseLike<T>,
+    options?: QueueEnqueueOptions,
+  ): Promise<T> {
     this.reads += 1;
-    return super.read(sessionId, operation);
+    return super.read(sessionId, operation, options);
   }
 
-  public override write<T>(sessionId: string, operation: () => T | PromiseLike<T>): Promise<T> {
+  public override write<T>(
+    sessionId: string,
+    operation: () => T | PromiseLike<T>,
+    options?: QueueEnqueueOptions,
+  ): Promise<T> {
     this.writes += 1;
-    return super.write(sessionId, operation);
+    return super.write(sessionId, operation, options);
   }
 }
 
@@ -87,6 +99,11 @@ interface HarnessOptions {
   readonly customRequest?: (command: string, body?: unknown) => PromiseLike<unknown>;
   readonly trusted?: boolean;
   readonly diagnostics?: DiagnosticSink;
+  readonly dap?: DapGateway;
+  readonly toolDeadlineMs?: number;
+  readonly stopDebuggingTimeoutMs?: number;
+  readonly stopDebugging?: (session: vscode.DebugSession) => PromiseLike<void>;
+  readonly now?: () => number;
 }
 
 export function debugHarness(options: HarnessOptions = {}) {
@@ -94,10 +111,11 @@ export function debugHarness(options: HarnessOptions = {}) {
   let sessionEntropy = 7;
   const sessions = new SessionRegistry(() => Buffer.alloc(16, sessionEntropy++));
   const references = new ReferenceStore(() => Buffer.alloc(32, 8));
-  const queue = options.queue ?? new CountingQueue();
+  const queue = options.queue ?? new CountingQueue(options.diagnostics);
   const states = new Map<string, DebugSessionState>();
   const eventBuffers = new Map<string, EventBuffer>();
   const customRequest = vi.fn(options.customRequest ?? (async (command: string) => defaultDapResponse(command)));
+  const stopDebugging = vi.fn(options.stopDebugging ?? (async () => undefined));
   const session = makeDebugSession("raw-session-id", customRequest);
   const selection = sessions.register(session, true)!;
   states.set(session.id, Object.freeze({
@@ -124,11 +142,15 @@ export function debugHarness(options: HarnessOptions = {}) {
       isTrusted: () => trusted,
       roots: () => [workspaceRoot],
     },
-    debug: { stopDebugging: vi.fn(async () => undefined) },
+    debug: { stopDebugging },
     stateForSession: (candidate) => states.get(candidate.id),
     references,
+    dap: options.dap,
     eventsForSession: (sessionRef) => eventBuffers.get(sessionRef),
+    toolDeadlineMs: options.toolDeadlineMs,
+    stopDebuggingTimeoutMs: options.stopDebuggingTimeoutMs,
     diagnostics: options.diagnostics,
+    now: options.now,
   });
   return {
     dispatcher,
@@ -140,6 +162,7 @@ export function debugHarness(options: HarnessOptions = {}) {
     session,
     selection,
     customRequest,
+    stopDebugging,
     setTrusted(value: boolean) {
       trusted = value;
     },

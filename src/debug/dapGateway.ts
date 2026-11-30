@@ -1,12 +1,51 @@
 import type * as vscode from "vscode";
 
-import { dapFailureError } from "../tools/errors.js";
+import {
+  cancelledError,
+  dapFailureError,
+  dapMutationTimeoutError,
+  dapQueueTimeoutError,
+  dapReadTimeoutError,
+  notAttachedError,
+  uncertainMutationCancelledError,
+} from "../tools/errors.js";
 import {
   describeValueType,
   emitDiagnostic,
   summarizeErrorForDiagnostics,
   type DiagnosticSink,
 } from "./diagnostics.js";
+
+export const DEFAULT_LIGHT_DAP_TIMEOUT_MS = 10_000;
+export const DEFAULT_INSPECTION_DAP_TIMEOUT_MS = 15_000;
+
+export type DapOperationCategory =
+  | "read"
+  | "mutation_control"
+  | "mutation_side_effect";
+
+export interface OrphanedDapRequest {
+  readonly command: string;
+  readonly category: DapOperationCategory;
+  readonly reason: "timeout" | "cancelled";
+  readonly settled: Promise<"resolved" | "rejected">;
+}
+
+export interface DapRequestOptions {
+  readonly signal?: AbortSignal;
+  readonly sessionSignal?: AbortSignal;
+  readonly timeoutMs?: number;
+  readonly sessionRef?: string;
+  readonly beforeDispatch?: () => void;
+  readonly onOrphaned?: (orphan: OrphanedDapRequest) => void;
+}
+
+export interface DapGatewayOptions {
+  readonly diagnostics?: DiagnosticSink;
+  readonly lightTimeoutMs?: number;
+  readonly inspectionTimeoutMs?: number;
+  readonly now?: () => number;
+}
 
 export interface DapThread {
   readonly id: number;
@@ -66,13 +105,43 @@ export function isThreadUnavailableDapError(error: unknown): boolean {
 /** The only component which sends and validates raw Debug Adapter Protocol. */
 export class DapGateway {
   readonly #diagnostics: DiagnosticSink | undefined;
+  readonly #lightTimeoutMs: number;
+  readonly #inspectionTimeoutMs: number;
+  readonly #now: () => number;
 
-  public constructor(diagnostics?: DiagnosticSink) {
-    this.#diagnostics = diagnostics;
+  public constructor(diagnosticsOrOptions?: DiagnosticSink | DapGatewayOptions) {
+    if (typeof diagnosticsOrOptions === "function" || diagnosticsOrOptions === undefined) {
+      this.#diagnostics = diagnosticsOrOptions;
+      this.#lightTimeoutMs = DEFAULT_LIGHT_DAP_TIMEOUT_MS;
+      this.#inspectionTimeoutMs = DEFAULT_INSPECTION_DAP_TIMEOUT_MS;
+      this.#now = Date.now;
+      return;
+    }
+    this.#diagnostics = diagnosticsOrOptions.diagnostics;
+    this.#lightTimeoutMs = positiveTimeoutOrDefault(
+      diagnosticsOrOptions.lightTimeoutMs,
+      DEFAULT_LIGHT_DAP_TIMEOUT_MS,
+    );
+    this.#inspectionTimeoutMs = positiveTimeoutOrDefault(
+      diagnosticsOrOptions.inspectionTimeoutMs,
+      DEFAULT_INSPECTION_DAP_TIMEOUT_MS,
+    );
+    this.#now = diagnosticsOrOptions.now ?? Date.now;
   }
 
-  public threads(session: vscode.DebugSession): Promise<readonly DapThread[]> {
-    return this.#request(session, "threads", () => ({}), parseThreads);
+  public threads(
+    session: vscode.DebugSession,
+    options?: DapRequestOptions,
+  ): Promise<readonly DapThread[]> {
+    return this.#request(
+      session,
+      "threads",
+      "read",
+      this.#lightTimeoutMs,
+      () => ({}),
+      parseThreads,
+      options,
+    );
   }
 
   public stackTrace(
@@ -80,28 +149,36 @@ export class DapGateway {
     threadId: number,
     startFrame: number,
     levels: number,
+    options?: DapRequestOptions,
   ): Promise<DapStackTrace> {
     return this.#request(
       session,
       "stackTrace",
+      "read",
+      this.#inspectionTimeoutMs,
       () => ({
         threadId: positiveHandle(threadId),
         startFrame: nonNegativeInteger(startFrame),
         levels: boundedPositiveInteger(levels, 20),
       }),
       parseStackTrace,
+      options,
     );
   }
 
   public scopes(
     session: vscode.DebugSession,
     frameId: number,
+    options?: DapRequestOptions,
   ): Promise<readonly DapScope[]> {
     return this.#request(
       session,
       "scopes",
+      "read",
+      this.#inspectionTimeoutMs,
       () => ({ frameId: positiveHandle(frameId) }),
       parseScopes,
+      options,
     );
   }
 
@@ -110,53 +187,101 @@ export class DapGateway {
     variablesReference: number,
     start: number,
     count: number,
+    options?: DapRequestOptions,
   ): Promise<readonly DapVariable[]> {
     return this.#request(
       session,
       "variables",
+      "read",
+      this.#inspectionTimeoutMs,
       () => ({
         variablesReference: positiveHandle(variablesReference),
         start: nonNegativeInteger(start),
         count: boundedPositiveInteger(count, 100),
       }),
       parseVariables,
+      options,
     );
   }
 
+  /**
+   * Unity Debugger Pure v0.3.3 evaluates both "hover" and "repl" contexts using
+   * Mono.Debugging EvaluationOptions.DefaultOptions (AllowTargetInvoke=true,
+   * AllowMethodEvaluation=true, AllowToStringCalls=true), so getter/method side
+   * effects cannot be ruled out. Classify conservatively as mutation_side_effect.
+   */
   public evaluateSafe(
     session: vscode.DebugSession,
     frameId: number,
     expression: string,
+    options?: DapRequestOptions,
   ): Promise<DapEvaluation> {
-    return this.#evaluate(session, frameId, expression, "hover");
+    return this.#evaluate(session, frameId, expression, "hover", options);
   }
 
   public evaluateExplicit(
     session: vscode.DebugSession,
     frameId: number,
     expression: string,
+    options?: DapRequestOptions,
   ): Promise<DapEvaluation> {
-    return this.#evaluate(session, frameId, expression, "repl");
+    return this.#evaluate(session, frameId, expression, "repl", options);
   }
 
-  public pause(session: vscode.DebugSession, threadId: number): Promise<void> {
-    return this.#control(session, "pause", threadId);
+  public setExceptionBreakpoints(
+    session: vscode.DebugSession,
+    filters: readonly string[],
+    options?: DapRequestOptions,
+  ): Promise<void> {
+    return this.#request(
+      session,
+      "setExceptionBreakpoints",
+      "mutation_side_effect",
+      this.#lightTimeoutMs,
+      () => ({ filters: filters.map(nonEmptyString) }),
+      parseEmptyOrObjectResponse,
+      options,
+    );
   }
 
-  public continue(session: vscode.DebugSession, threadId: number): Promise<void> {
-    return this.#control(session, "continue", threadId);
+  public pause(
+    session: vscode.DebugSession,
+    threadId: number,
+    options?: DapRequestOptions,
+  ): Promise<void> {
+    return this.#control(session, "pause", threadId, options);
   }
 
-  public stepIn(session: vscode.DebugSession, threadId: number): Promise<void> {
-    return this.#control(session, "stepIn", threadId);
+  public continue(
+    session: vscode.DebugSession,
+    threadId: number,
+    options?: DapRequestOptions,
+  ): Promise<void> {
+    return this.#control(session, "continue", threadId, options);
   }
 
-  public next(session: vscode.DebugSession, threadId: number): Promise<void> {
-    return this.#control(session, "next", threadId);
+  public stepIn(
+    session: vscode.DebugSession,
+    threadId: number,
+    options?: DapRequestOptions,
+  ): Promise<void> {
+    return this.#control(session, "stepIn", threadId, options);
   }
 
-  public stepOut(session: vscode.DebugSession, threadId: number): Promise<void> {
-    return this.#control(session, "stepOut", threadId);
+  public next(
+    session: vscode.DebugSession,
+    threadId: number,
+    options?: DapRequestOptions,
+  ): Promise<void> {
+    return this.#control(session, "next", threadId, options);
+  }
+
+  public stepOut(
+    session: vscode.DebugSession,
+    threadId: number,
+    options?: DapRequestOptions,
+  ): Promise<void> {
+    return this.#control(session, "stepOut", threadId, options);
   }
 
   async #evaluate(
@@ -164,16 +289,20 @@ export class DapGateway {
     frameId: number,
     expression: string,
     context: "hover" | "repl",
+    options?: DapRequestOptions,
   ): Promise<DapEvaluation> {
     return this.#request(
       session,
       "evaluate",
+      "mutation_side_effect",
+      this.#inspectionTimeoutMs,
       () => ({
         frameId: positiveHandle(frameId),
         expression: boundedExpression(expression),
         context,
       }),
       parseEvaluation,
+      options,
     );
   }
 
@@ -181,20 +310,27 @@ export class DapGateway {
     session: vscode.DebugSession,
     command: "pause" | "continue" | "stepIn" | "next" | "stepOut",
     threadId: number,
+    options?: DapRequestOptions,
   ): Promise<void> {
     await this.#request(
       session,
       command,
+      "mutation_control",
+      this.#lightTimeoutMs,
       () => ({ threadId: positiveHandle(threadId) }),
       parseControlResponse,
+      options,
     );
   }
 
-  async #request<T>(
+  #request<T>(
     session: vscode.DebugSession,
     command: string,
+    category: DapOperationCategory,
+    defaultTimeoutMs: number,
     buildBody: () => Readonly<Record<string, unknown>>,
     parse: (value: unknown) => T,
+    options?: DapRequestOptions,
   ): Promise<T> {
     let body: Readonly<Record<string, unknown>>;
     try {
@@ -205,39 +341,246 @@ export class DapGateway {
         stage: "validate_args",
         ...summarizeErrorForDiagnostics(error),
       });
-      throw Object.freeze(dapFailureError());
+      return Promise.reject(Object.freeze(dapFailureError()));
     }
 
-    let raw: unknown;
-    try {
-      raw = await session.customRequest(command, body);
-    } catch (error) {
-      emitDiagnostic(this.#diagnostics, "dap.failure", {
+    const signal = options?.signal;
+    const sessionSignal = options?.sessionSignal;
+    const sessionRef = options?.sessionRef;
+
+    if (sessionSignal?.aborted === true) {
+      emitDiagnostic(this.#diagnostics, "dap.cancelled", {
+        sessionRef,
         command,
-        stage: "custom_request",
-        ...summarizeErrorForDiagnostics(error, {
-          includeMessage: command !== "evaluate",
-        }),
+        category,
+        reason: "session_terminated",
+        dispatched: false,
       });
-      const failure = Object.freeze(dapFailureError());
-      if (isAdapterThreadUnavailableRejection(command, error)) {
-        THREAD_UNAVAILABLE_DAP_ERRORS.add(failure);
+      return Promise.reject(notAttachedError());
+    }
+    if (signal?.aborted === true) {
+      emitDiagnostic(this.#diagnostics, "dap.cancelled", {
+        sessionRef,
+        command,
+        category,
+        reason: "client_abort",
+        dispatched: false,
+      });
+      return Promise.reject(cancelledError());
+    }
+
+    const effectiveTimeoutMs = options?.timeoutMs !== undefined
+      ? Math.min(defaultTimeoutMs, options.timeoutMs)
+      : defaultTimeoutMs;
+    if (!Number.isFinite(effectiveTimeoutMs) || effectiveTimeoutMs <= 0) {
+      emitDiagnostic(this.#diagnostics, "dap.timeout", {
+        sessionRef,
+        command,
+        category,
+        timeoutMs: 0,
+        elapsedMs: 0,
+        dispatched: false,
+      });
+      return Promise.reject(dapQueueTimeoutError());
+    }
+
+    // Run synchronous isolation / termination gate with zero await gap before
+    // invoking session.customRequest so concurrent transitions cannot race in.
+    try {
+      options?.beforeDispatch?.();
+    } catch (error) {
+      return Promise.reject(error);
+    }
+
+    const startedAt = this.#now();
+    let rawPromise: Promise<unknown>;
+    try {
+      rawPromise = Promise.resolve(session.customRequest(command, body));
+    } catch (error) {
+      return Promise.reject(this.#wrapCustomRequestFailure(command, error));
+    }
+
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let resolveLateSettled: ((outcome: "resolved" | "rejected") => void) | undefined;
+
+      const createLateSettledPromise = (): Promise<"resolved" | "rejected"> =>
+        new Promise<"resolved" | "rejected">((done) => {
+          resolveLateSettled = done;
+        });
+
+      const cleanup = (): void => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        signal?.removeEventListener("abort", onClientAbort);
+        sessionSignal?.removeEventListener("abort", onSessionAbort);
+      };
+
+      const onSessionAbort = (): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        emitDiagnostic(this.#diagnostics, "dap.cancelled", {
+          sessionRef,
+          command,
+          category,
+          reason: "session_terminated",
+          dispatched: true,
+          elapsedMs: Math.max(0, this.#now() - startedAt),
+        });
+        reject(notAttachedError());
+      };
+
+      const onClientAbort = (): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        const lateSettled = createLateSettledPromise();
+        options?.onOrphaned?.(Object.freeze({
+          command,
+          category,
+          reason: "cancelled",
+          settled: lateSettled,
+        }));
+        emitDiagnostic(this.#diagnostics, "dap.cancelled", {
+          sessionRef,
+          command,
+          category,
+          reason: "client_abort",
+          dispatched: true,
+          elapsedMs: Math.max(0, this.#now() - startedAt),
+        });
+        reject(
+          category === "read"
+            ? cancelledError()
+            : uncertainMutationCancelledError(),
+        );
+      };
+
+      const onTimeout = (): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        const lateSettled = createLateSettledPromise();
+        options?.onOrphaned?.(Object.freeze({
+          command,
+          category,
+          reason: "timeout",
+          settled: lateSettled,
+        }));
+        emitDiagnostic(this.#diagnostics, "dap.timeout", {
+          sessionRef,
+          command,
+          category,
+          timeoutMs: effectiveTimeoutMs,
+          dispatched: true,
+          elapsedMs: Math.max(0, this.#now() - startedAt),
+        });
+        reject(
+          category === "read"
+            ? dapReadTimeoutError()
+            : dapMutationTimeoutError(),
+        );
+      };
+
+      // Always attach both resolution and rejection handlers to rawPromise so
+      // late rejections after timeout/cancellation never surface as unhandled.
+      rawPromise.then(
+        (value) => {
+          if (settled) {
+            emitDiagnostic(this.#diagnostics, "dap.late_settled", {
+              sessionRef,
+              command,
+              category,
+              outcome: "resolved",
+              elapsedMs: Math.max(0, this.#now() - startedAt),
+            });
+            resolveLateSettled?.("resolved");
+            return;
+          }
+          settled = true;
+          cleanup();
+          try {
+            resolve(parse(value));
+          } catch (error) {
+            emitDiagnostic(this.#diagnostics, "dap.failure", {
+              command,
+              stage: "parse_response",
+              responseType: describeValueType(value),
+              ...summarizeErrorForDiagnostics(error),
+            });
+            reject(Object.freeze(dapFailureError()));
+          }
+        },
+        (error: unknown) => {
+          if (settled) {
+            emitDiagnostic(this.#diagnostics, "dap.late_settled", {
+              sessionRef,
+              command,
+              category,
+              outcome: "rejected",
+              elapsedMs: Math.max(0, this.#now() - startedAt),
+            });
+            resolveLateSettled?.("rejected");
+            return;
+          }
+          settled = true;
+          cleanup();
+          reject(this.#wrapCustomRequestFailure(command, error));
+        },
+      );
+
+      if (sessionSignal !== undefined) {
+        if (sessionSignal.aborted) {
+          onSessionAbort();
+          return;
+        }
+        sessionSignal.addEventListener("abort", onSessionAbort, { once: true });
       }
-      throw failure;
-    }
-
-    try {
-      return parse(raw);
-    } catch (error) {
-      emitDiagnostic(this.#diagnostics, "dap.failure", {
-        command,
-        stage: "parse_response",
-        responseType: describeValueType(raw),
-        ...summarizeErrorForDiagnostics(error),
-      });
-      throw Object.freeze(dapFailureError());
-    }
+      if (signal !== undefined) {
+        if (signal.aborted) {
+          onClientAbort();
+          return;
+        }
+        signal.addEventListener("abort", onClientAbort, { once: true });
+      }
+      timer = setTimeout(onTimeout, effectiveTimeoutMs);
+    });
   }
+
+  #wrapCustomRequestFailure(command: string, error: unknown): unknown {
+    emitDiagnostic(this.#diagnostics, "dap.failure", {
+      command,
+      stage: "custom_request",
+      ...summarizeErrorForDiagnostics(error, {
+        includeMessage: command !== "evaluate",
+      }),
+    });
+    const failure = Object.freeze(dapFailureError());
+    if (isAdapterThreadUnavailableRejection(command, error)) {
+      THREAD_UNAVAILABLE_DAP_ERRORS.add(failure);
+    }
+    return failure;
+  }
+}
+
+function positiveTimeoutOrDefault(
+  value: number | undefined,
+  fallback: number,
+): number {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return value;
+  }
+  return fallback;
 }
 
 function parseThreads(value: unknown): readonly DapThread[] {
@@ -328,7 +671,11 @@ function parseVariables(value: unknown): readonly DapVariable[] {
 
 function parseEvaluation(value: unknown): DapEvaluation {
   const input = record(value);
-  const result: { result: string; type?: string; variablesReference: number } = {
+  const result: {
+    result: string;
+    type?: string;
+    variablesReference: number;
+  } = {
     result: requiredString(input.result),
     variablesReference: childHandle(input.variablesReference),
   };
@@ -349,6 +696,13 @@ function parseControlResponse(value: unknown): void {
   ) {
     throw new TypeError("invalid control response");
   }
+}
+
+function parseEmptyOrObjectResponse(value: unknown): void {
+  if (value === undefined || value === null) {
+    return;
+  }
+  record(value);
 }
 
 function record(value: unknown): Record<string, unknown> {

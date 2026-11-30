@@ -41,6 +41,7 @@ import { notAttachedError } from "./tools/errors.js";
 
 const DEBUG_TYPE = "unity-debugger-pure";
 const MAX_PENDING_LIFECYCLE_DIAGNOSTICS = 64;
+const MAX_PENDING_DAP_DIAGNOSTICS = 128;
 const LIFECYCLE_DAP_COMMANDS = new Set([
   "initialize",
   "attach",
@@ -51,6 +52,21 @@ const LIFECYCLE_DAP_EVENTS = new Set([
   "initialized",
   "terminated",
   "exited",
+]);
+const TRACKED_DAP_COMMANDS = new Set([
+  "threads",
+  "stackTrace",
+  "setBreakpoints",
+  "setFunctionBreakpoints",
+  "setExceptionBreakpoints",
+  "pause",
+  "continue",
+  "next",
+  "stepIn",
+  "stepOut",
+  "scopes",
+  "variables",
+  "evaluate",
 ]);
 const CONTROL_DIAGNOSTIC_COMMANDS = new Set([
   "pause",
@@ -131,6 +147,7 @@ interface SessionRuntime {
   readonly events: EventBuffer;
   readonly createdAt: number;
   readonly pendingLifecycleRequests: Map<number, Readonly<{ command: string; startedAt: number }>>;
+  readonly pendingDapRequests: Map<number, Readonly<{ command: string; startedAt: number }>>;
 }
 
 let activeRuntime: ExtensionRuntime | undefined;
@@ -166,7 +183,7 @@ export async function activateWithDependencies(
   await dependency.activate();
 
   const sessions = new SessionRegistry();
-  const queue = new SessionCommandQueue();
+  const queue = new SessionCommandQueue(boundary.diagnostics);
   const references = new ReferenceStore();
   const breakpoints = new BreakpointRegistry();
   const dap = new DapGateway(boundary.diagnostics);
@@ -206,6 +223,8 @@ export async function activateWithDependencies(
       failure = error;
     }
     for (const runtime of runtimeBySessionRef.values()) {
+      runtime.pendingLifecycleRequests.clear();
+      runtime.pendingDapRequests.clear();
       runtime.events.invalidate(notAttachedError());
     }
     try {
@@ -261,6 +280,7 @@ export async function activateWithDependencies(
   const acceptAdapterMessage = (runtime: SessionRuntime, message: unknown): void => {
     try {
       logLifecycleAdapterMessage(boundary.diagnostics, runtime, message);
+      logTrackedDapAdapterMessage(boundary.diagnostics, runtime, message);
       logFailedControlResponse(boundary.diagnostics, runtime.sessionRef, message);
       const before = runtime.projector.snapshot();
       const projected = runtime.projector.acceptAdapterMessage(message);
@@ -300,6 +320,7 @@ export async function activateWithDependencies(
     const runtime = runtimeBySessionId.get(session.id);
     if (runtime !== undefined && runtime.session === existingSession) {
       runtime.pendingLifecycleRequests.clear();
+      runtime.pendingDapRequests.clear();
       runtime.events.invalidate(notAttachedError());
       runtimeBySessionId.delete(session.id);
       runtimeBySessionRef.delete(runtime.sessionRef);
@@ -337,6 +358,7 @@ export async function activateWithDependencies(
           runtimeBySessionId.get(session.id) === runtime
         ) {
           runtime.pendingLifecycleRequests.clear();
+          runtime.pendingDapRequests.clear();
           runtime.events.invalidate(notAttachedError());
           runtimeBySessionId.delete(session.id);
           runtimeBySessionRef.delete(runtime.sessionRef);
@@ -369,6 +391,7 @@ export async function activateWithDependencies(
     if (runtime === undefined || runtime.session !== session) {
       if (runtime !== undefined) {
         runtime.pendingLifecycleRequests.clear();
+        runtime.pendingDapRequests.clear();
         runtime.events.invalidate(notAttachedError());
         references.invalidate(runtime.sessionRef);
         runtimeBySessionRef.delete(runtime.sessionRef);
@@ -381,6 +404,7 @@ export async function activateWithDependencies(
         events: new EventBuffer(sequencer),
         createdAt: Date.now(),
         pendingLifecycleRequests: new Map(),
+        pendingDapRequests: new Map(),
       });
       runtimeBySessionId.set(session.id, runtime);
       runtimeBySessionRef.set(selection.sessionRef, runtime);
@@ -410,6 +434,7 @@ export async function activateWithDependencies(
       onWillReceiveMessage(message: unknown) {
         if (runtimeBySessionId.get(session.id) === captured) {
           logLifecycleClientMessage(boundary.diagnostics, captured, message);
+          logTrackedDapClientMessage(boundary.diagnostics, captured, message);
           captured.projector.observeClientMessage(message);
         }
       },
@@ -810,6 +835,85 @@ function logLifecycleAdapterMessage(
       ...(exitCode === undefined ? {} : { exitCode }),
     });
   }
+}
+
+function logTrackedDapClientMessage(
+  diagnostics: DiagnosticSink | undefined,
+  runtime: SessionRuntime,
+  message: unknown,
+): void {
+  if (
+    diagnostics === undefined ||
+    !isRecord(message) ||
+    message.type !== "request" ||
+    typeof message.command !== "string" ||
+    !TRACKED_DAP_COMMANDS.has(message.command)
+  ) {
+    return;
+  }
+  const now = Date.now();
+  const requestSeq = Number.isSafeInteger(message.seq)
+    ? (message.seq as number)
+    : undefined;
+  if (requestSeq !== undefined) {
+    runtime.pendingDapRequests.delete(requestSeq);
+    if (runtime.pendingDapRequests.size >= MAX_PENDING_DAP_DIAGNOSTICS) {
+      const oldest = runtime.pendingDapRequests.keys().next().value;
+      if (oldest !== undefined) {
+        runtime.pendingDapRequests.delete(oldest);
+      }
+    }
+    runtime.pendingDapRequests.set(
+      requestSeq,
+      Object.freeze({ command: message.command, startedAt: now }),
+    );
+  }
+  emitDiagnostic(diagnostics, "dap.request", {
+    sessionRef: runtime.sessionRef,
+    command: message.command,
+    phase: runtime.projector.snapshot().phase,
+    pendingCount: runtime.pendingDapRequests.size,
+    elapsedMs: Math.max(0, now - runtime.createdAt),
+    ...(requestSeq === undefined ? {} : { requestSeq }),
+  });
+}
+
+function logTrackedDapAdapterMessage(
+  diagnostics: DiagnosticSink | undefined,
+  runtime: SessionRuntime,
+  message: unknown,
+): void {
+  if (
+    diagnostics === undefined ||
+    !isRecord(message) ||
+    message.type !== "response" ||
+    typeof message.command !== "string" ||
+    !TRACKED_DAP_COMMANDS.has(message.command)
+  ) {
+    return;
+  }
+  const now = Date.now();
+  const requestSeq = Number.isSafeInteger(message.request_seq)
+    ? (message.request_seq as number)
+    : undefined;
+  let requestElapsedMs: number | undefined;
+  if (requestSeq !== undefined) {
+    const pending = runtime.pendingDapRequests.get(requestSeq);
+    runtime.pendingDapRequests.delete(requestSeq);
+    if (pending !== undefined && pending.command === message.command) {
+      requestElapsedMs = Math.max(0, now - pending.startedAt);
+    }
+  }
+  emitDiagnostic(diagnostics, "dap.response", {
+    sessionRef: runtime.sessionRef,
+    command: message.command,
+    success: message.success === true,
+    phase: runtime.projector.snapshot().phase,
+    pendingCount: runtime.pendingDapRequests.size,
+    elapsedMs: Math.max(0, now - runtime.createdAt),
+    ...(requestSeq === undefined ? {} : { requestSeq }),
+    ...(requestElapsedMs === undefined ? {} : { requestElapsedMs }),
+  });
 }
 
 function logFailedControlResponse(

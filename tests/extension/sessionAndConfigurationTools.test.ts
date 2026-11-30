@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type * as vscode from "vscode";
 
 import { SessionCommandQueue } from "../../src/debug/commandQueue.js";
+import { DapGateway } from "../../src/debug/dapGateway.js";
 import {
   formatDiagnosticLine,
   type DiagnosticFields,
@@ -88,6 +89,8 @@ interface HarnessOptions {
   readonly roots?: readonly string[];
   readonly sessionTrackTimeoutMs?: number;
   readonly onDiagnostic?: (event: string, details?: DiagnosticFields) => void;
+  readonly dap?: DapGateway;
+  readonly stopDebugging?: (session: vscode.DebugSession) => PromiseLike<void>;
 }
 
 function harness(options: HarnessOptions = {}) {
@@ -111,11 +114,11 @@ function harness(options: HarnessOptions = {}) {
     _workspaceRoot: string,
     _configurationName: string,
   ) => false);
-  const stopDebugging = vi.fn(async () => undefined);
+  const stopDebugging = vi.fn(options.stopDebugging ?? (async () => undefined));
   const dispatcher = new ToolDispatcher({
     dependency: { discoverTargets, startAttach },
     sessions,
-    queue: new SessionCommandQueue(),
+    queue: new SessionCommandQueue(options.onDiagnostic),
     breakpoints: { list: () => [], add: () => ({ breakpointRef: "breakpoint-1" }), remove: () => undefined },
     workspace: {
       isTrusted: () => trusted,
@@ -123,6 +126,7 @@ function harness(options: HarnessOptions = {}) {
     },
     debug: { stopDebugging, startDebugging },
     stateForSession: (session) => states.get(session.id),
+    dap: options.dap,
     launchConfigurations: { read: readLaunchConfiguration },
     sessionTrackTimeoutMs: options.sessionTrackTimeoutMs ?? 5_000,
     diagnostics: options.onDiagnostic,
@@ -1681,5 +1685,123 @@ describe("launch configuration tools", () => {
     expect(events.some((entry) =>
       entry.event === "selection.release_cleared" && entry.details?.sessionRef === firstSel.sessionRef
     )).toBe(true);
+  });
+
+  it("refuses to reuse or duplicate a read_in_flight, mutation_uncertain, or terminating session in start_configuration", async () => {
+    const events: Array<{ event: string; details?: DiagnosticFields }> = [];
+    let settleRead!: (value: unknown) => void;
+    let finishStop!: () => void;
+    const customRequest = vi.fn(async (command: string) => {
+      if (command === "threads") {
+        return await new Promise((resolve) => { settleRead = resolve; });
+      }
+      if (command === "setExceptionBreakpoints") {
+        return await new Promise(() => undefined);
+      }
+      return {};
+    });
+    const {
+      dispatcher,
+      launchFiles,
+      sessions,
+      states,
+      startDebugging,
+      track,
+    } = harness({
+      roots: [firstRoot],
+      dap: new DapGateway({ lightTimeoutMs: 25, inspectionTimeoutMs: 25 }),
+      stopDebugging: () => new Promise<void>((resolve) => { finishStop = resolve; }),
+      onDiagnostic: (event, details) => events.push({ event, details }),
+    });
+    launchFiles.set(firstRoot, endpointLaunch());
+
+    const live = debugSession({
+      id: "isolated-config-session",
+      name: configurationName,
+      configuration: configuration({ endPoint: endpoint }),
+      customRequest,
+    });
+    const sel = track(live);
+    states.set(live.id, state("stopped"));
+    dispatcher.onSessionStateChanged(sel.sessionRef);
+
+    // 1. Trigger read_in_flight via threads timeout.
+    await expect(dispatcher.call("unity_debug_threads", {
+      sessionRef: sel.sessionRef,
+    }, "client-1")).rejects.toMatchObject({
+      code: "TIMEOUT",
+      currentState: "adapter_unresponsive",
+    });
+
+    await expect(dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-1")).rejects.toMatchObject({
+      code: "TIMEOUT",
+      retryable: true,
+      currentState: "adapter_unresponsive",
+    });
+    expect(startDebugging).not.toHaveBeenCalled();
+
+    // Recover read_in_flight so we can test mutation_uncertain on the same session.
+    settleRead({ threads: [{ id: 1, name: "Main" }] });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // 2. Trigger mutation_uncertain via setExceptionBreakpoints timeout.
+    await expect(dispatcher.call("unity_debug_set_exception_breakpoints", {
+      sessionRef: sel.sessionRef,
+      mode: "uncaught",
+    }, "client-1")).rejects.toMatchObject({
+      code: "TIMEOUT",
+      retryable: false,
+      currentState: "uncertain_after_timeout",
+    });
+
+    await expect(dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-1")).rejects.toMatchObject({
+      code: "DAP_FAILURE",
+      retryable: false,
+      currentState: "uncertain_after_timeout",
+    });
+    expect(startDebugging).not.toHaveBeenCalled();
+
+    // 3. Begin explicit termination; while terminating, start_configuration also fails closed.
+    const terminating = dispatcher.call("unity_debug_disconnect", {
+      sessionRef: sel.sessionRef,
+      terminateSession: true,
+    }, "client-1");
+    await Promise.resolve();
+
+    await expect(dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-1")).rejects.toMatchObject({
+      code: "DAP_FAILURE",
+      retryable: true,
+      currentState: "terminating",
+    });
+    expect(startDebugging).not.toHaveBeenCalled();
+
+    finishStop();
+    await expect(terminating).resolves.toEqual({
+      sessionRef: sel.sessionRef,
+      terminated: true,
+    });
+    // Even after stopDebugging resolves, the terminating token remains active until
+    // the session is actually removed from SessionRegistry.
+    await expect(dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-1")).rejects.toMatchObject({
+      code: "DAP_FAILURE",
+      retryable: true,
+      currentState: "terminating",
+    });
+    expect(startDebugging).not.toHaveBeenCalled();
+
+    sessions.remove(live);
+    dispatcher.onSessionStateChanged(sel.sessionRef);
+
+    expect(events.filter((entry) => entry.event === "start_configuration.blocked_isolated").map(
+      (entry) => entry.details?.isolation,
+    )).toEqual(["read_in_flight", "mutation_uncertain", "terminating", "terminating"]);
   });
 });

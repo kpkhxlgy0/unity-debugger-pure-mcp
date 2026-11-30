@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { DapGateway } from "../../src/debug/dapGateway.js";
 import {
   debugHarness,
   defaultDapResponse,
@@ -589,5 +590,131 @@ describe("ToolDispatcher execution control", () => {
         entry.details?.threadId === 71
       )).toBe(true);
     }
+  });
+
+  it("isolates as mutation_uncertain on continue/step/pause timeout and keeps isolation even after late settlement until termination", async () => {
+    let settleLateContinue!: (value: unknown) => void;
+    const diagnostics: Array<{ event: string; details?: Record<string, unknown> }> = [];
+    const harness = debugHarness({
+      dap: new DapGateway({
+        diagnostics: (event, details) => { diagnostics.push({ event, details }); },
+        lightTimeoutMs: 25,
+        inspectionTimeoutMs: 25,
+      }),
+      diagnostics: (event, details) => { diagnostics.push({ event, details }); },
+      customRequest: async (command) => {
+        if (command === "continue") {
+          return await new Promise((resolve) => { settleLateContinue = resolve; });
+        }
+        return defaultDapResponse(command);
+      },
+    });
+
+    await expect(harness.dispatcher.call("unity_debug_continue", {
+      sessionRef: harness.selection.sessionRef,
+    })).rejects.toMatchObject({
+      code: "TIMEOUT",
+      retryable: false,
+      currentState: "uncertain_after_timeout",
+    });
+
+    // Late settlement of a mutation does NOT auto-recover mutation_uncertain.
+    settleLateContinue({});
+    await Promise.resolve();
+    await Promise.resolve();
+
+    await expect(harness.dispatcher.call("unity_debug_threads", {
+      sessionRef: harness.selection.sessionRef,
+    })).rejects.toMatchObject({
+      code: "DAP_FAILURE",
+      retryable: false,
+      currentState: "uncertain_after_timeout",
+    });
+
+    // Termination clears isolation metadata cleanly.
+    harness.sessions.remove(harness.session);
+    harness.dispatcher.onSessionStateChanged(harness.selection.sessionRef);
+    expect(diagnostics.some((entry) =>
+      entry.event === "dap.session_isolation_cleared" &&
+      entry.details?.previousIsolation === "mutation_uncertain"
+    )).toBe(true);
+  });
+
+  it("marks post-dispatch cancellation of state-changing control requests as non-retryable and isolates the session", async () => {
+    const harness = debugHarness({
+      dap: new DapGateway({ lightTimeoutMs: 5_000, inspectionTimeoutMs: 5_000 }),
+      customRequest: async (command) => {
+        if (command === "next") {
+          return await new Promise(() => undefined);
+        }
+        return defaultDapResponse(command);
+      },
+    });
+    const controller = new AbortController();
+    const pendingStep = harness.dispatcher.call("unity_debug_step", {
+      sessionRef: harness.selection.sessionRef,
+      kind: "over",
+    }, "default", controller.signal);
+    await Promise.resolve();
+    controller.abort();
+
+    await expect(pendingStep).rejects.toMatchObject({
+      code: "CANCELLED",
+      retryable: false,
+      currentState: "uncertain_after_cancel",
+    });
+
+    // Follow-up control/inspection fails closed with mutation_uncertain.
+    await expect(harness.dispatcher.call("unity_debug_continue", {
+      sessionRef: harness.selection.sessionRef,
+    })).rejects.toMatchObject({
+      code: "DAP_FAILURE",
+      retryable: false,
+      currentState: "uncertain_after_timeout",
+    });
+    expect(harness.customRequest.mock.calls).toEqual([["next", { threadId: 71 }]]);
+  });
+
+  it("treats pause threads-lookup timeout as read_in_flight without dispatching pause and recovers after late threads response", async () => {
+    let settleThreads!: (value: unknown) => void;
+    let threadsCalls = 0;
+    const harness = debugHarness({
+      dap: new DapGateway({ lightTimeoutMs: 25, inspectionTimeoutMs: 25 }),
+      customRequest: async (command) => {
+        if (command === "threads") {
+          threadsCalls += 1;
+          if (threadsCalls === 1) {
+            return await new Promise((resolve) => { settleThreads = resolve; });
+          }
+        }
+        return defaultDapResponse(command);
+      },
+    });
+    harness.states.set(harness.session.id, Object.freeze({
+      phase: "running",
+      stopGeneration: 4,
+      eventSequence: 12,
+    }));
+
+    await expect(harness.dispatcher.call("unity_debug_pause", {
+      sessionRef: harness.selection.sessionRef,
+    })).rejects.toMatchObject({
+      code: "TIMEOUT",
+      retryable: true,
+      currentState: "adapter_unresponsive",
+    });
+    expect(harness.customRequest.mock.calls).toEqual([["threads", {}]]);
+
+    // Late threads response recovers read_in_flight so a retry succeeds.
+    settleThreads(defaultDapResponse("threads"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    await expect(harness.dispatcher.call("unity_debug_pause", {
+      sessionRef: harness.selection.sessionRef,
+    })).resolves.toMatchObject({
+      sessionRef: harness.selection.sessionRef,
+      state: "running",
+      transitioning: true,
+    });
   });
 });

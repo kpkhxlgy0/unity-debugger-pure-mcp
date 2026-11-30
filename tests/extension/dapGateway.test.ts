@@ -328,4 +328,162 @@ describe("DapGateway", () => {
     }
     expect(session.customRequest).not.toHaveBeenCalled();
   });
+
+  it("times out read requests as retryable, traps late settlements, and notifies onOrphaned", async () => {
+    let settleLate!: (value: unknown) => void;
+    const diagnostics: Array<{ event: string; details?: Record<string, unknown> }> = [];
+    const session = {
+      customRequest: vi.fn(() => new Promise((resolve) => { settleLate = resolve; })),
+    } as unknown as vscode.DebugSession;
+    const gateway = new DapGateway({
+      diagnostics: (event, details) => { diagnostics.push({ event, details }); },
+      lightTimeoutMs: 25,
+      inspectionTimeoutMs: 25,
+    });
+    const orphans: Array<{ command: string; category: string; reason: string; settled: Promise<string> }> = [];
+
+    await expect(
+      gateway.threads(session, {
+        sessionRef: "session-1",
+        onOrphaned: (orphan) => { orphans.push(orphan); },
+      }),
+    ).rejects.toMatchObject({
+      code: "TIMEOUT",
+      retryable: true,
+      currentState: "adapter_unresponsive",
+    });
+
+    expect(orphans).toHaveLength(1);
+    expect(orphans[0]).toMatchObject({
+      command: "threads",
+      category: "read",
+      reason: "timeout",
+    });
+    expect(diagnostics.some((entry) =>
+      entry.event === "dap.timeout" &&
+      entry.details?.command === "threads" &&
+      entry.details?.category === "read" &&
+      entry.details?.dispatched === true
+    )).toBe(true);
+
+    settleLate({ threads: [] });
+    await expect(orphans[0]!.settled).resolves.toBe("resolved");
+    expect(diagnostics.some((entry) =>
+      entry.event === "dap.late_settled" &&
+      entry.details?.command === "threads" &&
+      entry.details?.outcome === "resolved"
+    )).toBe(true);
+  });
+
+  it("conservatively classifies evaluateSafe and setExceptionBreakpoints as mutation_side_effect on timeout and post-dispatch cancel", async () => {
+    let rejectLate!: (reason: unknown) => void;
+    const session = {
+      customRequest: vi.fn(() => new Promise((_, reject) => { rejectLate = reject; })),
+    } as unknown as vscode.DebugSession;
+    const gateway = new DapGateway({
+      lightTimeoutMs: 25,
+      inspectionTimeoutMs: 25,
+    });
+    const orphans: Array<{ command: string; category: string; reason: string; settled: Promise<string> }> = [];
+
+    await expect(
+      gateway.evaluateSafe(session, 4, "player.Health", {
+        onOrphaned: (orphan) => { orphans.push(orphan); },
+      }),
+    ).rejects.toMatchObject({
+      code: "TIMEOUT",
+      retryable: false,
+      currentState: "uncertain_after_timeout",
+    });
+    expect(orphans[0]).toMatchObject({
+      command: "evaluate",
+      category: "mutation_side_effect",
+      reason: "timeout",
+    });
+
+    // Late rejection must be safely trapped without unhandled rejection.
+    rejectLate(new Error("late adapter failure"));
+    await expect(orphans[0]!.settled).resolves.toBe("rejected");
+
+    const controller = new AbortController();
+    const pendingExbp = gateway.setExceptionBreakpoints(session, ["uncaught"], {
+      signal: controller.signal,
+      onOrphaned: (orphan) => { orphans.push(orphan); },
+    });
+    controller.abort();
+    await expect(pendingExbp).rejects.toMatchObject({
+      code: "CANCELLED",
+      retryable: false,
+      currentState: "uncertain_after_cancel",
+    });
+    expect(orphans[1]).toMatchObject({
+      command: "setExceptionBreakpoints",
+      category: "mutation_side_effect",
+      reason: "cancelled",
+    });
+  });
+
+  it("returns retryable CANCELLED before dispatch and on post-dispatch read cancel, and NOT_ATTACHED on sessionSignal abort", async () => {
+    const session = {
+      customRequest: vi.fn(() => new Promise(() => undefined)),
+    } as unknown as vscode.DebugSession;
+    const gateway = new DapGateway({ lightTimeoutMs: 5_000 });
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(
+      gateway.continue(session, 7, { signal: preAborted.signal }),
+    ).rejects.toMatchObject({
+      code: "CANCELLED",
+      retryable: true,
+    });
+    expect(session.customRequest).not.toHaveBeenCalled();
+
+    const readController = new AbortController();
+    const pendingRead = gateway.threads(session, { signal: readController.signal });
+    readController.abort();
+    await expect(pendingRead).rejects.toMatchObject({
+      code: "CANCELLED",
+      retryable: true,
+    });
+
+    const sessionController = new AbortController();
+    const pendingForTermination = gateway.stackTrace(session, 7, 0, 20, {
+      sessionSignal: sessionController.signal,
+    });
+    sessionController.abort();
+    await expect(pendingForTermination).rejects.toMatchObject({
+      code: "NOT_ATTACHED",
+    });
+  });
+
+  it("runs beforeDispatch synchronously before customRequest and rejects zero-timeout without dispatching", async () => {
+    const session = sessionWith({ threads: [] });
+    const gateway = new DapGateway();
+
+    await expect(
+      gateway.threads(session, {
+        beforeDispatch: () => {
+          throw {
+            code: "DAP_FAILURE",
+            message: "blocked",
+            retryable: false,
+            currentState: "uncertain_after_timeout",
+            action: "terminate",
+          };
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "DAP_FAILURE",
+      currentState: "uncertain_after_timeout",
+    });
+
+    await expect(
+      gateway.threads(session, { timeoutMs: 0 }),
+    ).rejects.toMatchObject({
+      code: "TIMEOUT",
+      currentState: "queue_timeout",
+    });
+    expect(session.customRequest).not.toHaveBeenCalled();
+  });
 });

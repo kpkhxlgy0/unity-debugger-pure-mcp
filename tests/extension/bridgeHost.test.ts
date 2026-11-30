@@ -15,6 +15,7 @@ import {
   type BridgeToolRequest,
 } from "../../src/bridge/bridgeHost.js";
 import { FrameDecoder, encodeFrame } from "../../src/bridge/framing.js";
+import { DapGateway } from "../../src/debug/dapGateway.js";
 import { BridgeClient } from "../../server/src/bridgeClient.js";
 import { debugHarness } from "./debugToolsHarness.js";
 
@@ -616,5 +617,116 @@ describe("BridgeHost", () => {
     releaseCleanup();
     await closing;
     expect(closeResolved).toBe(true);
+  });
+
+  it("propagates DAP timeout, post-dispatch bridge cancellation, and independent termination over the live bridge pipe", async () => {
+    let customRequestEntered!: () => void;
+    let enteredPromise = new Promise<void>((resolve) => {
+      customRequestEntered = resolve;
+    });
+    const harness = debugHarness({
+      dap: new DapGateway({ lightTimeoutMs: 40, inspectionTimeoutMs: 40 }),
+      customRequest: () => {
+        customRequestEntered();
+        return new Promise(() => undefined);
+      },
+    });
+    const host = createHost(
+      (request) =>
+        harness.dispatcher.call(
+          request.name,
+          request.input,
+          request.connectionId,
+          request.signal,
+        ),
+      (context) => harness.dispatcher.onDisconnect(context.connectionId),
+    );
+    const descriptor = await host.listen();
+    const client = await BridgeClient.connect(descriptor);
+
+    try {
+      // 1. Hung read times out cleanly over the bridge with structured TIMEOUT.
+      await expect(
+        client.callTool("unity_debug_threads", {
+          sessionRef: harness.selection.sessionRef,
+        }),
+      ).rejects.toMatchObject({
+        detail: {
+          code: "TIMEOUT",
+          retryable: true,
+          currentState: "adapter_unresponsive",
+        },
+      });
+
+      // 2. Explicit disconnect(terminateSession: true) succeeds immediately despite read_in_flight.
+      await expect(
+        client.callTool("unity_debug_disconnect", {
+          sessionRef: harness.selection.sessionRef,
+          terminateSession: true,
+        }),
+      ).resolves.toEqual({
+        sessionRef: harness.selection.sessionRef,
+        terminated: true,
+      });
+      expect(harness.stopDebugging).toHaveBeenCalledOnce();
+
+      // 3. Re-test post-dispatch bridge cancellation on a fresh session with a long DAP timeout.
+      const cancelHarness = debugHarness({
+        dap: new DapGateway({ lightTimeoutMs: 10_000, inspectionTimeoutMs: 10_000 }),
+        customRequest: () => {
+          customRequestEntered();
+          return new Promise(() => undefined);
+        },
+      });
+      enteredPromise = new Promise<void>((resolve) => {
+        customRequestEntered = resolve;
+      });
+      const cancelHost = createHost(
+        (request) =>
+          cancelHarness.dispatcher.call(
+            request.name,
+            request.input,
+            request.connectionId,
+            request.signal,
+          ),
+        (context) => cancelHarness.dispatcher.onDisconnect(context.connectionId),
+      );
+      const cancelDescriptor = await cancelHost.listen();
+      const cancelClient = await BridgeClient.connect(cancelDescriptor);
+      try {
+        const controller = new AbortController();
+        const pendingContinue = cancelClient.callTool(
+          "unity_debug_continue",
+          { sessionRef: cancelHarness.selection.sessionRef },
+          controller.signal,
+        );
+        await enteredPromise;
+        controller.abort();
+        await expect(pendingContinue).rejects.toMatchObject({
+          detail: {
+            code: "CANCELLED",
+            retryable: false,
+            currentState: "uncertain_after_cancel",
+          },
+        });
+
+        // After post-dispatch cancellation of continue, session is isolated as mutation_uncertain.
+        await expect(
+          cancelClient.callTool("unity_debug_threads", {
+            sessionRef: cancelHarness.selection.sessionRef,
+          }),
+        ).rejects.toMatchObject({
+          detail: {
+            code: "DAP_FAILURE",
+            retryable: false,
+            currentState: "uncertain_after_timeout",
+          },
+        });
+      } finally {
+        await cancelClient.close();
+      }
+    } finally {
+      await client.close();
+    }
   });
 });

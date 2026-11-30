@@ -412,7 +412,7 @@ const DESCRIPTIONS = Object.freeze({
   unity_debug_scopes: "List scopes for an opaque stack frame reference.",
   unity_debug_variables: "Read bounded variables using an opaque variables reference.",
   unity_debug_snapshot: "Read a bounded stopped-state snapshot.",
-  unity_debug_evaluate_safe: "Evaluate without permitting target code execution.",
+  unity_debug_evaluate_safe: "Evaluate an expression in the debugger hover context. The current Unity Debugger Pure adapter can still invoke getters, ToString, or methods, so side effects are not ruled out.",
   unity_debug_evaluate_explicit: "Evaluate with literal consent for target side effects.",
   unity_debug_pause: "Pause a running debugger session.",
   unity_debug_continue: "Continue a stopped debugger session.",
@@ -431,13 +431,13 @@ const READ_ONLY = new Set<ToolName>([
   "unity_debug_scopes",
   "unity_debug_variables",
   "unity_debug_snapshot",
-  "unity_debug_evaluate_safe",
   "unity_debug_wait_for_event",
 ]);
 
 const DESTRUCTIVE = new Set<ToolName>([
   "unity_debug_disconnect",
   "unity_debug_remove_breakpoint",
+  "unity_debug_evaluate_safe",
   "unity_debug_evaluate_explicit",
   "unity_debug_continue",
   "unity_debug_step",

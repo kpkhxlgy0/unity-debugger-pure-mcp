@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { DapGateway } from "../../src/debug/dapGateway.js";
 import {
   assertNoRawDapHandleKeys,
   debugHarness,
@@ -367,6 +368,251 @@ describe("ToolDispatcher inspection and evaluation", () => {
       Array.from({ length: snapshot.variables.length }, (_, index) => `value-${index}`),
     );
     expect(harness.references.activeReferenceCount).toBe(countPublishedReferences(snapshot));
+  });
+
+  it("serializes evaluateSafe through the write lane and isolates as mutation_uncertain on timeout or post-dispatch cancel", async () => {
+    const diagnostics: Array<{ event: string; details?: Record<string, unknown> }> = [];
+    const harness = debugHarness({
+      dap: new DapGateway({
+        diagnostics: (event, details) => { diagnostics.push({ event, details }); },
+        lightTimeoutMs: 30,
+        inspectionTimeoutMs: 30,
+      }),
+      diagnostics: (event, details) => { diagnostics.push({ event, details }); },
+      customRequest: async (command) => {
+        if (command === "evaluate") {
+          return await new Promise(() => undefined);
+        }
+        return defaultDapResponse(command);
+      },
+    });
+    const threads = await harness.dispatcher.call("unity_debug_threads", {
+      sessionRef: harness.selection.sessionRef,
+    }) as { threads: Array<{ threadRef: string }> };
+    const stack = await harness.dispatcher.call("unity_debug_stack_trace", {
+      sessionRef: harness.selection.sessionRef,
+      threadRef: threads.threads[0]!.threadRef,
+    }) as { frames: Array<{ frameRef: string }> };
+    const writesBefore = harness.queue.writes;
+
+    await expect(harness.dispatcher.call("unity_debug_evaluate_safe", {
+      sessionRef: harness.selection.sessionRef,
+      frameRef: stack.frames[0]!.frameRef,
+      expression: "player.Health",
+    })).rejects.toMatchObject({
+      code: "TIMEOUT",
+      retryable: false,
+      currentState: "uncertain_after_timeout",
+    });
+    expect(harness.queue.writes).toBe(writesBefore + 1);
+
+    // Subsequent read is blocked by mutation_uncertain until termination.
+    const callsBeforeBlocked = harness.customRequest.mock.calls.length;
+    await expect(harness.dispatcher.call("unity_debug_threads", {
+      sessionRef: harness.selection.sessionRef,
+    })).rejects.toMatchObject({
+      code: "DAP_FAILURE",
+      retryable: false,
+      currentState: "uncertain_after_timeout",
+    });
+    expect(harness.customRequest.mock.calls.length).toBe(callsBeforeBlocked);
+
+    // Post-dispatch cancel on evaluateSafe on a second harness returns CANCELLED retryable:false.
+    const cancelHarness = debugHarness({
+      dap: new DapGateway({ lightTimeoutMs: 5_000, inspectionTimeoutMs: 5_000 }),
+      customRequest: async (command) => {
+        if (command === "evaluate") {
+          return await new Promise(() => undefined);
+        }
+        return defaultDapResponse(command);
+      },
+    });
+    const t2 = await cancelHarness.dispatcher.call("unity_debug_threads", {
+      sessionRef: cancelHarness.selection.sessionRef,
+    }) as { threads: Array<{ threadRef: string }> };
+    const s2 = await cancelHarness.dispatcher.call("unity_debug_stack_trace", {
+      sessionRef: cancelHarness.selection.sessionRef,
+      threadRef: t2.threads[0]!.threadRef,
+    }) as { frames: Array<{ frameRef: string }> };
+    const controller = new AbortController();
+    const pendingEval = cancelHarness.dispatcher.call("unity_debug_evaluate_safe", {
+      sessionRef: cancelHarness.selection.sessionRef,
+      frameRef: s2.frames[0]!.frameRef,
+      expression: "player.Health",
+    }, "default", controller.signal);
+    await Promise.resolve();
+    await Promise.resolve();
+    controller.abort();
+
+    await expect(pendingEval).rejects.toMatchObject({
+      code: "CANCELLED",
+      retryable: false,
+      currentState: "uncertain_after_cancel",
+    });
+    await expect(cancelHarness.dispatcher.call("unity_debug_threads", {
+      sessionRef: cancelHarness.selection.sessionRef,
+    })).rejects.toMatchObject({
+      code: "DAP_FAILURE",
+      retryable: false,
+      currentState: "uncertain_after_timeout",
+    });
+  });
+
+  it("includes queue wait time in the overall tool deadline and never executes evicted requests", async () => {
+    let releaseBlocker!: () => void;
+    const harness = debugHarness({
+      toolDeadlineMs: 30,
+      dap: new DapGateway({ lightTimeoutMs: 5_000, inspectionTimeoutMs: 5_000 }),
+    });
+    const blocker = harness.queue.write(
+      harness.selection.sessionRef,
+      () => new Promise<void>((resolve) => { releaseBlocker = resolve; }),
+    );
+
+    const queuedThreads = harness.dispatcher.call("unity_debug_threads", {
+      sessionRef: harness.selection.sessionRef,
+    });
+
+    await expect(queuedThreads).rejects.toMatchObject({
+      code: "TIMEOUT",
+      retryable: true,
+      currentState: "queue_timeout",
+    });
+
+    releaseBlocker();
+    await blocker;
+    await Promise.resolve();
+    expect(harness.customRequest).not.toHaveBeenCalled();
+  });
+
+  it("isolates read_in_flight across multiple concurrent hung reads and recovers only after every late response settles", async () => {
+    let settleFirst!: (value: unknown) => void;
+    let rejectSecond!: (error: unknown) => void;
+    let threadsCalls = 0;
+    const diagnostics: Array<{ event: string; details?: Record<string, unknown> }> = [];
+    const harness = debugHarness({
+      dap: new DapGateway({
+        diagnostics: (event, details) => { diagnostics.push({ event, details }); },
+        lightTimeoutMs: 30,
+        inspectionTimeoutMs: 30,
+      }),
+      diagnostics: (event, details) => { diagnostics.push({ event, details }); },
+      customRequest: async (command) => {
+        if (command === "threads") {
+          threadsCalls += 1;
+          if (threadsCalls === 1) {
+            return await new Promise((resolve) => { settleFirst = resolve; });
+          }
+          if (threadsCalls === 2) {
+            return await new Promise((_, reject) => { rejectSecond = reject; });
+          }
+        }
+        return defaultDapResponse(command);
+      },
+    });
+
+    // Two concurrent reads enter customRequest together and both time out.
+    const first = harness.dispatcher.call("unity_debug_threads", {
+      sessionRef: harness.selection.sessionRef,
+    });
+    const second = harness.dispatcher.call("unity_debug_threads", {
+      sessionRef: harness.selection.sessionRef,
+    });
+
+    await expect(first).rejects.toMatchObject({
+      code: "TIMEOUT",
+      retryable: true,
+      currentState: "adapter_unresponsive",
+    });
+    await expect(second).rejects.toMatchObject({
+      code: "TIMEOUT",
+      retryable: true,
+      currentState: "adapter_unresponsive",
+    });
+    expect(threadsCalls).toBe(2);
+
+    // While both orphaned reads are unsettled, new reads are rejected without calling customRequest.
+    await expect(harness.dispatcher.call("unity_debug_threads", {
+      sessionRef: harness.selection.sessionRef,
+    })).rejects.toMatchObject({
+      code: "TIMEOUT",
+      retryable: true,
+      currentState: "adapter_unresponsive",
+    });
+    expect(threadsCalls).toBe(2);
+
+    // Settling only the first late response keeps read_in_flight active.
+    settleFirst(defaultDapResponse("threads"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await expect(harness.dispatcher.call("unity_debug_threads", {
+      sessionRef: harness.selection.sessionRef,
+    })).rejects.toMatchObject({
+      code: "TIMEOUT",
+      retryable: true,
+      currentState: "adapter_unresponsive",
+    });
+    expect(threadsCalls).toBe(2);
+
+    // Settling the second late response (with a rejection) is safely trapped and recovers the session.
+    rejectSecond(new Error("late failure"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    await expect(harness.dispatcher.call("unity_debug_threads", {
+      sessionRef: harness.selection.sessionRef,
+    })).resolves.toMatchObject({
+      sessionRef: harness.selection.sessionRef,
+      state: "stopped",
+    });
+    expect(threadsCalls).toBe(3);
+    expect(diagnostics.some((entry) => entry.event === "dap.session_recovered")).toBe(true);
+  });
+
+  it("blocks the next DAP step of an active snapshot via beforeDispatch if a concurrent read isolates the session", async () => {
+    let settleSnapshotThreads!: (value: unknown) => void;
+    let threadsCalls = 0;
+    const harness = debugHarness({
+      dap: new DapGateway({ lightTimeoutMs: 5_000, inspectionTimeoutMs: 5_000 }),
+      customRequest: async (command) => {
+        if (command === "threads") {
+          threadsCalls += 1;
+          if (threadsCalls === 1) {
+            return await new Promise((resolve) => { settleSnapshotThreads = resolve; });
+          }
+          // Second concurrent read hangs until cancelled post-dispatch.
+          return await new Promise(() => undefined);
+        }
+        return defaultDapResponse(command);
+      },
+    });
+
+    const snapshot = harness.dispatcher.call("unity_debug_snapshot", {
+      sessionRef: harness.selection.sessionRef,
+    });
+    const hungController = new AbortController();
+    const hungRead = harness.dispatcher.call("unity_debug_threads", {
+      sessionRef: harness.selection.sessionRef,
+    }, "default", hungController.signal);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Cancel hungRead post-dispatch so the session enters read_in_flight while snapshot awaits threads.
+    hungController.abort();
+    await expect(hungRead).rejects.toMatchObject({
+      code: "CANCELLED",
+      retryable: true,
+    });
+
+    // Snapshot's threads call returns, then its stackTrace dispatch must be blocked synchronously by beforeDispatch.
+    settleSnapshotThreads(defaultDapResponse("threads"));
+    await expect(snapshot).rejects.toMatchObject({
+      code: "TIMEOUT",
+      currentState: "adapter_unresponsive",
+    });
+    expect(harness.customRequest.mock.calls.map(([cmd]) => cmd)).toEqual([
+      "threads",
+      "threads",
+    ]);
+    expect(harness.references.activeReferenceCount).toBe(0);
   });
 });
 

@@ -6,15 +6,20 @@ import type {
   BreakpointView,
   OwnedBreakpoint,
 } from "../debug/breakpointRegistry.js";
-import type { SessionCommandQueue } from "../debug/commandQueue.js";
+import type {
+  QueueEnqueueOptions,
+  SessionCommandQueue,
+} from "../debug/commandQueue.js";
 import {
   DapGateway,
   isThreadUnavailableDapError,
   type DapEvaluation,
+  type DapRequestOptions,
   type DapScope,
   type DapStackFrame,
   type DapThread,
   type DapVariable,
+  type OrphanedDapRequest,
 } from "../debug/dapGateway.js";
 import {
   emitDiagnostic,
@@ -53,20 +58,28 @@ import {
   configurationStartFailedError,
   configurationStartInProgressError,
   configurationWorkspaceNotAllowedError,
+  dapQueueTimeoutError,
+  isolatedExistingSessionError,
   launchConfigurationError,
   noTargetError,
   notAttachedError,
   notStoppedError,
   reloadingError,
   sanitizedToolError,
+  sessionMutationUncertainError,
+  sessionReadInFlightError,
+  sessionTerminatingError,
   sessionTrackingTimeoutError,
   sessionWorkspaceNotAllowedError,
   sideEffectsNotAllowedError,
   staleReferenceError,
   stepThreadUnavailableError,
+  stopDebuggingCancelledError,
+  stopDebuggingTimeoutError,
   targetWorkspaceNotAllowedError,
   unverifiedExistingSessionError,
   workspaceUntrustedError,
+  type SessionIsolationKind,
   type SessionTrackingTimeoutReason,
 } from "./errors.js";
 import {
@@ -110,7 +123,14 @@ const DEFAULT_CLIENT_ID = "default";
 const DEBUG_TYPE = "unity-debugger-pure";
 const TARGET_CAPABILITY_TTL_MS = 60_000;
 const DEFAULT_SESSION_TRACK_TIMEOUT_MS = 5_000;
+const DEFAULT_TOOL_DEADLINE_MS = 25_000;
+const DEFAULT_STOP_DEBUGGING_TIMEOUT_MS = 10_000;
 const ATTACH_QUEUE_KEY = "\0unity-debugger-pure-mcp/attach";
+
+interface SessionDapHealth {
+  readonly orphanedReads: Set<symbol>;
+  mutationUncertain: boolean;
+}
 
 interface TargetCapabilities {
   readonly expiresAt: number;
@@ -196,6 +216,8 @@ export interface ToolDispatcherOptions {
   readonly eventsForSession?: (sessionRef: string) => EventBuffer | undefined;
   readonly launchConfigurations?: LaunchConfigurationSource;
   readonly sessionTrackTimeoutMs?: number;
+  readonly toolDeadlineMs?: number;
+  readonly stopDebuggingTimeoutMs?: number;
   readonly diagnostics?: DiagnosticSink;
   readonly now?: () => number;
 }
@@ -243,6 +265,8 @@ export class ToolDispatcher {
   readonly #eventsForSession: (sessionRef: string) => EventBuffer | undefined;
   readonly #launchConfigurations: LaunchConfigurationSource;
   readonly #sessionTrackTimeoutMs: number;
+  readonly #toolDeadlineMs: number;
+  readonly #stopDebuggingTimeoutMs: number;
   readonly #diagnostics: DiagnosticSink | undefined;
   readonly #now: () => number;
   readonly #clients = new Map<string, ClientState>();
@@ -256,6 +280,9 @@ export class ToolDispatcher {
   readonly #siblingsAtTermination = new Map<string, ReadonlySet<string>>();
   readonly #observedStates = new Map<string, ObservedSessionState>();
   readonly #controlTransitions = new Map<string, ControlTransition>();
+  readonly #sessionAbortControllers = new Map<string, AbortController>();
+  readonly #dapHealthBySessionRef = new Map<string, SessionDapHealth>();
+  readonly #terminatingSessions = new Map<string, symbol>();
 
   public constructor(options: ToolDispatcherOptions) {
     this.#dependency = options.dependency;
@@ -267,13 +294,24 @@ export class ToolDispatcher {
     this.#stateForSession = options.stateForSession;
     this.#references = options.references ?? new ReferenceStore();
     this.#diagnostics = options.diagnostics;
-    this.#dap = options.dap ?? new DapGateway(options.diagnostics);
+    this.#dap = options.dap ?? new DapGateway({
+      diagnostics: options.diagnostics,
+      now: options.now,
+    });
     this.#eventsForSession = options.eventsForSession ?? (() => undefined);
     this.#launchConfigurations = options.launchConfigurations ?? {
       read: readWorkspaceLaunchText,
     };
     this.#sessionTrackTimeoutMs = options.sessionTrackTimeoutMs
       ?? DEFAULT_SESSION_TRACK_TIMEOUT_MS;
+    this.#toolDeadlineMs = positiveDurationOrDefault(
+      options.toolDeadlineMs,
+      DEFAULT_TOOL_DEADLINE_MS,
+    );
+    this.#stopDebuggingTimeoutMs = positiveDurationOrDefault(
+      options.stopDebuggingTimeoutMs,
+      DEFAULT_STOP_DEBUGGING_TIMEOUT_MS,
+    );
     this.#now = options.now ?? Date.now;
   }
 
@@ -337,12 +375,14 @@ export class ToolDispatcher {
           );
         case "unity_debug_add_breakpoint": {
           const parsed = ADD_BREAKPOINT_INPUT_SCHEMA.parse(input);
+          this.#assertNoIsolatedOrTerminatingSession("unity_debug_add_breakpoint");
           return Object.freeze({
             breakpoint: this.#breakpoints.add(parsed, this.#workspaceRoots()),
           });
         }
         case "unity_debug_remove_breakpoint": {
           const parsed = REMOVE_BREAKPOINT_INPUT_SCHEMA.parse(input);
+          this.#assertNoIsolatedOrTerminatingSession("unity_debug_remove_breakpoint");
           this.#breakpoints.remove(parsed.breakpointRef);
           return Object.freeze({
             breakpointRef: parsed.breakpointRef,
@@ -463,6 +503,7 @@ export class ToolDispatcher {
       const state = this.#currentState(session);
       this.#syncState(selection.sessionRef, state);
       if (state.phase === "terminated") {
+        this.#abortSessionRequests(selection.sessionRef);
         this.#recordSiblingsAtTermination(selection.sessionRef);
       }
     } catch {
@@ -585,7 +626,16 @@ export class ToolDispatcher {
     let selection: SessionSelection;
     let reused: boolean;
     if (matching.length === 1) {
-      selection = matching[0];
+      const candidate = matching[0]!;
+      const isolation = this.#sessionIsolationKind(candidate.sessionRef);
+      if (isolation !== undefined) {
+        emitDiagnostic(this.#diagnostics, "attach.blocked_isolated", {
+          sessionRef: candidate.sessionRef,
+          isolation,
+        });
+        throw isolatedExistingSessionError(isolation);
+      }
+      selection = candidate;
       reused = true;
     } else {
       this.#assertRequestAuthorized(clientId, client, signal);
@@ -645,19 +695,31 @@ export class ToolDispatcher {
       });
     }
 
-    return this.#queue.write(selection.sessionRef, async () => {
-      this.#assertRequestAuthorized(clientId, client, signal);
-      const current = this.#sessions.select(selection.sessionRef);
-      const liveSession = this.#sessions.resolveDebugSession(current);
-      this.#assertRequestAuthorized(clientId, client, signal);
-      await this.#debug.stopDebugging(liveSession);
-      if (this.#isCurrentClient(clientId, client)) {
-        this.#releaseSelection(client, selection.sessionRef);
-      }
-      return Object.freeze({
+    // Explicit termination uses a dedicated path independent of the general
+    // DAP SessionCommandQueue so a hung DAP request cannot block recovery.
+    this.#assertRequestAuthorized(clientId, client, signal);
+    const current = this.#sessions.select(selection.sessionRef);
+    const liveSession = this.#sessions.resolveDebugSession(current);
+    if (this.#terminatingSessions.has(selection.sessionRef)) {
+      emitDiagnostic(this.#diagnostics, "disconnect.blocked_duplicate", {
         sessionRef: selection.sessionRef,
-        terminated: true,
       });
+      throw sessionTerminatingError();
+    }
+    const terminationToken = Symbol("terminating");
+    this.#terminatingSessions.set(selection.sessionRef, terminationToken);
+    await this.#awaitStopDebugging(
+      selection.sessionRef,
+      liveSession,
+      terminationToken,
+      signal,
+    );
+    if (this.#isCurrentClient(clientId, client)) {
+      this.#releaseSelection(client, selection.sessionRef);
+    }
+    return Object.freeze({
+      sessionRef: selection.sessionRef,
+      terminated: true,
     });
   }
 
@@ -672,26 +734,39 @@ export class ToolDispatcher {
     const client = this.#clientState(clientId);
     this.#assertRequestAuthorized(clientId, client, signal);
     const selection = this.#requiredSelection(input.sessionRef, clientId);
+    this.#assertSessionNotIsolated(
+      selection.sessionRef,
+      "unity_debug_set_exception_breakpoints",
+    );
     const filters = input.mode === "none" ? [] : [input.mode];
+    const deadline = this.#toolDeadline();
 
-    await this.#queue.write(selection.sessionRef, async () => {
-      this.#assertRequestAuthorized(clientId, client, signal);
-      // The queue may have waited behind another command; resolve again at the
-      // point of use instead of trusting an earlier DebugSession object.
-      const current = this.#sessions.select(selection.sessionRef);
-      const liveSession = this.#sessions.resolveDebugSession(current);
-      this.#assertRequestAuthorized(clientId, client, signal);
-      try {
-        await liveSession.customRequest("setExceptionBreakpoints", { filters });
-      } catch (error) {
-        emitDiagnostic(this.#diagnostics, "dap.failure", {
-          command: "setExceptionBreakpoints",
-          stage: "custom_request",
-          ...summarizeErrorForDiagnostics(error),
-        });
-        throw sanitizedToolError(error);
-      }
-    });
+    await this.#queue.write(
+      selection.sessionRef,
+      async () => {
+        this.#assertRequestAuthorized(clientId, client, signal);
+        this.#assertSessionNotIsolated(
+          selection.sessionRef,
+          "unity_debug_set_exception_breakpoints",
+        );
+        // The queue may have waited behind another command; resolve again at the
+        // point of use instead of trusting an earlier DebugSession object.
+        const current = this.#sessions.select(selection.sessionRef);
+        const liveSession = this.#sessions.resolveDebugSession(current);
+        this.#assertRequestAuthorized(clientId, client, signal);
+        await this.#dap.setExceptionBreakpoints(
+          liveSession,
+          filters,
+          this.#dapOptions(
+            selection.sessionRef,
+            "unity_debug_set_exception_breakpoints",
+            deadline,
+            signal,
+          ),
+        );
+      },
+      this.#queueOptions(deadline, signal),
+    );
 
     return Object.freeze({
       sessionRef: selection.sessionRef,
@@ -707,22 +782,41 @@ export class ToolDispatcher {
     const client = this.#clientState(clientId);
     this.#assertRequestAuthorized(clientId, client, signal);
     const selection = this.#trackedSelection(input.sessionRef, clientId);
-    return this.#queue.read(selection.sessionRef, async () => {
-      this.#assertRequestAuthorized(clientId, client, signal);
-      const context = this.#stoppedContext(selection.sessionRef);
-      const threads = await this.#dap.threads(context.session);
-      this.#assertRequestAuthorized(clientId, client, signal);
-      const freshState = this.#recheckStopped(context);
-      const result = Object.freeze({
-        ...this.#resultMetadata(selection.sessionRef, freshState),
-        threads: Object.freeze(threads.map((thread) => this.#threadView(
+    this.#assertSessionNotIsolated(selection.sessionRef, "unity_debug_threads");
+    const deadline = this.#toolDeadline();
+    return this.#queue.read(
+      selection.sessionRef,
+      async () => {
+        this.#assertRequestAuthorized(clientId, client, signal);
+        this.#assertSessionNotIsolated(selection.sessionRef, "unity_debug_threads");
+        const context = this.#stoppedContext(selection.sessionRef);
+        const threads = await this.#dap.threads(
+          context.session,
+          this.#dapOptions(
+            selection.sessionRef,
+            "unity_debug_threads",
+            deadline,
+            signal,
+          ),
+        );
+        this.#assertRequestAuthorized(clientId, client, signal);
+        this.#assertSessionNotUncertainOrTerminating(
           selection.sessionRef,
-          freshState.stopGeneration,
-          thread,
-        ))),
-      });
-      return this.#boundedReferenceResult(result, ["threads"]);
-    });
+          "unity_debug_threads",
+        );
+        const freshState = this.#recheckStopped(context);
+        const result = Object.freeze({
+          ...this.#resultMetadata(selection.sessionRef, freshState),
+          threads: Object.freeze(threads.map((thread) => this.#threadView(
+            selection.sessionRef,
+            freshState.stopGeneration,
+            thread,
+          ))),
+        });
+        return this.#boundedReferenceResult(result, ["threads"]);
+      },
+      this.#queueOptions(deadline, signal),
+    );
   }
 
   async #stackTrace(
@@ -733,35 +827,58 @@ export class ToolDispatcher {
     const client = this.#clientState(clientId);
     this.#assertRequestAuthorized(clientId, client, signal);
     const selection = this.#trackedSelection(input.sessionRef, clientId);
-    return this.#queue.read(selection.sessionRef, async () => {
-      this.#assertRequestAuthorized(clientId, client, signal);
-      const context = this.#stoppedContext(selection.sessionRef);
-      const threadId = this.#references.resolve<number>(
-        input.threadRef,
-        selection.sessionRef,
-        context.state.stopGeneration,
-        "thread",
-      );
-      const stack = await this.#dap.stackTrace(
-        context.session,
-        threadId,
-        input.startFrame,
-        input.levels,
-      );
-      this.#assertRequestAuthorized(clientId, client, signal);
-      const freshState = this.#recheckStopped(context);
-      const frames = stack.stackFrames.slice(0, input.levels);
-      const result = Object.freeze({
-        ...this.#resultMetadata(selection.sessionRef, freshState),
-        totalFrames: stack.totalFrames ?? frames.length,
-        frames: Object.freeze(frames.map((frame) => this.#frameView(
+    this.#assertSessionNotIsolated(
+      selection.sessionRef,
+      "unity_debug_stack_trace",
+    );
+    const deadline = this.#toolDeadline();
+    return this.#queue.read(
+      selection.sessionRef,
+      async () => {
+        this.#assertRequestAuthorized(clientId, client, signal);
+        this.#assertSessionNotIsolated(
           selection.sessionRef,
-          freshState.stopGeneration,
-          frame,
-        ))),
-      });
-      return this.#boundedReferenceResult(result, ["frames"]);
-    });
+          "unity_debug_stack_trace",
+        );
+        const context = this.#stoppedContext(selection.sessionRef);
+        const threadId = this.#references.resolve<number>(
+          input.threadRef,
+          selection.sessionRef,
+          context.state.stopGeneration,
+          "thread",
+        );
+        const stack = await this.#dap.stackTrace(
+          context.session,
+          threadId,
+          input.startFrame,
+          input.levels,
+          this.#dapOptions(
+            selection.sessionRef,
+            "unity_debug_stack_trace",
+            deadline,
+            signal,
+          ),
+        );
+        this.#assertRequestAuthorized(clientId, client, signal);
+        this.#assertSessionNotUncertainOrTerminating(
+          selection.sessionRef,
+          "unity_debug_stack_trace",
+        );
+        const freshState = this.#recheckStopped(context);
+        const frames = stack.stackFrames.slice(0, input.levels);
+        const result = Object.freeze({
+          ...this.#resultMetadata(selection.sessionRef, freshState),
+          totalFrames: stack.totalFrames ?? frames.length,
+          frames: Object.freeze(frames.map((frame) => this.#frameView(
+            selection.sessionRef,
+            freshState.stopGeneration,
+            frame,
+          ))),
+        });
+        return this.#boundedReferenceResult(result, ["frames"]);
+      },
+      this.#queueOptions(deadline, signal),
+    );
   }
 
   async #scopes(
@@ -772,28 +889,48 @@ export class ToolDispatcher {
     const client = this.#clientState(clientId);
     this.#assertRequestAuthorized(clientId, client, signal);
     const selection = this.#trackedSelection(input.sessionRef, clientId);
-    return this.#queue.read(selection.sessionRef, async () => {
-      this.#assertRequestAuthorized(clientId, client, signal);
-      const context = this.#stoppedContext(selection.sessionRef);
-      const frameId = this.#references.resolve<number>(
-        input.frameRef,
-        selection.sessionRef,
-        context.state.stopGeneration,
-        "frame",
-      );
-      const scopes = await this.#dap.scopes(context.session, frameId);
-      this.#assertRequestAuthorized(clientId, client, signal);
-      const freshState = this.#recheckStopped(context);
-      const result = Object.freeze({
-        ...this.#resultMetadata(selection.sessionRef, freshState),
-        scopes: Object.freeze(scopes.map((scope) => this.#scopeView(
+    this.#assertSessionNotIsolated(selection.sessionRef, "unity_debug_scopes");
+    const deadline = this.#toolDeadline();
+    return this.#queue.read(
+      selection.sessionRef,
+      async () => {
+        this.#assertRequestAuthorized(clientId, client, signal);
+        this.#assertSessionNotIsolated(selection.sessionRef, "unity_debug_scopes");
+        const context = this.#stoppedContext(selection.sessionRef);
+        const frameId = this.#references.resolve<number>(
+          input.frameRef,
           selection.sessionRef,
-          freshState.stopGeneration,
-          scope,
-        ))),
-      });
-      return this.#boundedReferenceResult(result, ["scopes"]);
-    });
+          context.state.stopGeneration,
+          "frame",
+        );
+        const scopes = await this.#dap.scopes(
+          context.session,
+          frameId,
+          this.#dapOptions(
+            selection.sessionRef,
+            "unity_debug_scopes",
+            deadline,
+            signal,
+          ),
+        );
+        this.#assertRequestAuthorized(clientId, client, signal);
+        this.#assertSessionNotUncertainOrTerminating(
+          selection.sessionRef,
+          "unity_debug_scopes",
+        );
+        const freshState = this.#recheckStopped(context);
+        const result = Object.freeze({
+          ...this.#resultMetadata(selection.sessionRef, freshState),
+          scopes: Object.freeze(scopes.map((scope) => this.#scopeView(
+            selection.sessionRef,
+            freshState.stopGeneration,
+            scope,
+          ))),
+        });
+        return this.#boundedReferenceResult(result, ["scopes"]);
+      },
+      this.#queueOptions(deadline, signal),
+    );
   }
 
   async #variables(
@@ -804,34 +941,54 @@ export class ToolDispatcher {
     const client = this.#clientState(clientId);
     this.#assertRequestAuthorized(clientId, client, signal);
     const selection = this.#trackedSelection(input.sessionRef, clientId);
-    return this.#queue.read(selection.sessionRef, async () => {
-      this.#assertRequestAuthorized(clientId, client, signal);
-      const context = this.#stoppedContext(selection.sessionRef);
-      const variablesReference = this.#resolveVariablesReference(
-        input.variablesRef,
-        selection.sessionRef,
-        context.state.stopGeneration,
-      );
-      const variables = await this.#dap.variables(
-        context.session,
-        variablesReference,
-        input.start,
-        input.count,
-      );
-      this.#assertRequestAuthorized(clientId, client, signal);
-      const freshState = this.#recheckStopped(context);
-      const result = Object.freeze({
-        ...this.#resultMetadata(selection.sessionRef, freshState),
-        variables: Object.freeze(variables.slice(0, input.count).map((variable) =>
-          this.#variableView(
+    this.#assertSessionNotIsolated(selection.sessionRef, "unity_debug_variables");
+    const deadline = this.#toolDeadline();
+    return this.#queue.read(
+      selection.sessionRef,
+      async () => {
+        this.#assertRequestAuthorized(clientId, client, signal);
+        this.#assertSessionNotIsolated(
+          selection.sessionRef,
+          "unity_debug_variables",
+        );
+        const context = this.#stoppedContext(selection.sessionRef);
+        const variablesReference = this.#resolveVariablesReference(
+          input.variablesRef,
+          selection.sessionRef,
+          context.state.stopGeneration,
+        );
+        const variables = await this.#dap.variables(
+          context.session,
+          variablesReference,
+          input.start,
+          input.count,
+          this.#dapOptions(
             selection.sessionRef,
-            freshState.stopGeneration,
-            variable,
-          )
-        )),
-      });
-      return this.#boundedReferenceResult(result, ["variables"]);
-    });
+            "unity_debug_variables",
+            deadline,
+            signal,
+          ),
+        );
+        this.#assertRequestAuthorized(clientId, client, signal);
+        this.#assertSessionNotUncertainOrTerminating(
+          selection.sessionRef,
+          "unity_debug_variables",
+        );
+        const freshState = this.#recheckStopped(context);
+        const result = Object.freeze({
+          ...this.#resultMetadata(selection.sessionRef, freshState),
+          variables: Object.freeze(variables.slice(0, input.count).map((variable) =>
+            this.#variableView(
+              selection.sessionRef,
+              freshState.stopGeneration,
+              variable,
+            )
+          )),
+        });
+        return this.#boundedReferenceResult(result, ["variables"]);
+      },
+      this.#queueOptions(deadline, signal),
+    );
   }
 
   async #snapshot(
@@ -842,72 +999,140 @@ export class ToolDispatcher {
     const client = this.#clientState(clientId);
     this.#assertRequestAuthorized(clientId, client, signal);
     const selection = this.#trackedSelection(input.sessionRef, clientId);
-    return this.#queue.read(selection.sessionRef, async () => {
-      this.#assertRequestAuthorized(clientId, client, signal);
-      const context = this.#stoppedContext(selection.sessionRef);
-      const threads = await this.#dap.threads(context.session);
-      this.#afterInspectionAwait(context, clientId, client, signal);
-      const selectedThread = selectStoppedThread(threads, context.state.threadId);
-      let frames: readonly DapStackFrame[] = [];
-      let scopes: readonly DapScope[] = [];
-      let variables: readonly DapVariable[] = [];
-      if (selectedThread !== undefined) {
-        const stack = await this.#dap.stackTrace(
-          context.session,
-          selectedThread.id,
-          0,
-          20,
+    this.#assertSessionNotIsolated(selection.sessionRef, "unity_debug_snapshot");
+    const deadline = this.#toolDeadline();
+    return this.#queue.read(
+      selection.sessionRef,
+      async () => {
+        this.#assertRequestAuthorized(clientId, client, signal);
+        this.#assertSessionNotIsolated(
+          selection.sessionRef,
+          "unity_debug_snapshot",
         );
-        this.#afterInspectionAwait(context, clientId, client, signal);
-        frames = stack.stackFrames.slice(0, 20);
-      }
-      if (frames[0] !== undefined) {
-        scopes = await this.#dap.scopes(context.session, frames[0].id);
-        this.#afterInspectionAwait(context, clientId, client, signal);
-      }
-      const firstScope = scopes.find((scope) => !scope.expensive);
-      if (firstScope !== undefined) {
-        variables = await this.#dap.variables(
+        const context = this.#stoppedContext(selection.sessionRef);
+        const threads = await this.#dap.threads(
           context.session,
-          firstScope.variablesReference,
-          0,
-          100,
+          this.#dapOptions(
+            selection.sessionRef,
+            "unity_debug_snapshot",
+            deadline,
+            signal,
+          ),
         );
-        this.#afterInspectionAwait(context, clientId, client, signal);
-        variables = variables.slice(0, 100);
-      }
-      // No opaque reference is allocated until every requested DAP operation
-      // has succeeded and the generation has passed its final check.
-      this.#assertRequestAuthorized(clientId, client, signal);
-      const freshState = this.#recheckStopped(context);
-      const result = Object.freeze({
-        ...this.#resultMetadata(selection.sessionRef, freshState),
-        reason: freshState.reason,
-        thread: selectedThread === undefined
-          ? null
-          : this.#threadView(
+        this.#afterInspectionAwait(
+          context,
+          "unity_debug_snapshot",
+          clientId,
+          client,
+          signal,
+        );
+        const selectedThread = selectStoppedThread(threads, context.state.threadId);
+        let frames: readonly DapStackFrame[] = [];
+        let scopes: readonly DapScope[] = [];
+        let variables: readonly DapVariable[] = [];
+        if (selectedThread !== undefined) {
+          const stack = await this.#dap.stackTrace(
+            context.session,
+            selectedThread.id,
+            0,
+            20,
+            this.#dapOptions(
+              selection.sessionRef,
+              "unity_debug_snapshot",
+              deadline,
+              signal,
+            ),
+          );
+          this.#afterInspectionAwait(
+            context,
+            "unity_debug_snapshot",
+            clientId,
+            client,
+            signal,
+          );
+          frames = stack.stackFrames.slice(0, 20);
+        }
+        if (frames[0] !== undefined) {
+          scopes = await this.#dap.scopes(
+            context.session,
+            frames[0].id,
+            this.#dapOptions(
+              selection.sessionRef,
+              "unity_debug_snapshot",
+              deadline,
+              signal,
+            ),
+          );
+          this.#afterInspectionAwait(
+            context,
+            "unity_debug_snapshot",
+            clientId,
+            client,
+            signal,
+          );
+        }
+        const firstScope = scopes.find((scope) => !scope.expensive);
+        if (firstScope !== undefined) {
+          variables = await this.#dap.variables(
+            context.session,
+            firstScope.variablesReference,
+            0,
+            100,
+            this.#dapOptions(
+              selection.sessionRef,
+              "unity_debug_snapshot",
+              deadline,
+              signal,
+            ),
+          );
+          this.#afterInspectionAwait(
+            context,
+            "unity_debug_snapshot",
+            clientId,
+            client,
+            signal,
+          );
+          variables = variables.slice(0, 100);
+        }
+        // No opaque reference is allocated until every requested DAP operation
+        // has succeeded and the generation has passed its final check.
+        const freshState = this.#afterInspectionAwait(
+          context,
+          "unity_debug_snapshot",
+          clientId,
+          client,
+          signal,
+        );
+        const result = Object.freeze({
+          ...this.#resultMetadata(selection.sessionRef, freshState),
+          reason: freshState.reason,
+          thread: selectedThread === undefined
+            ? null
+            : this.#threadView(
+              selection.sessionRef,
+              freshState.stopGeneration,
+              selectedThread,
+            ),
+          frames: Object.freeze(frames.map((frame) => this.#frameView(
             selection.sessionRef,
             freshState.stopGeneration,
-            selectedThread,
-          ),
-        frames: Object.freeze(frames.map((frame) => this.#frameView(
-          selection.sessionRef,
-          freshState.stopGeneration,
-          frame,
-        ))),
-        scopes: Object.freeze(scopes.map((scope) => this.#scopeView(
-          selection.sessionRef,
-          freshState.stopGeneration,
-          scope,
-        ))),
-        variables: Object.freeze(variables.map((variable) => this.#variableView(
-          selection.sessionRef,
-          freshState.stopGeneration,
-          variable,
-        ))),
-      });
-      return this.#boundedReferenceResult(result, ["frames", "scopes", "variables"]);
-    });
+            frame,
+          ))),
+          scopes: Object.freeze(scopes.map((scope) => this.#scopeView(
+            selection.sessionRef,
+            freshState.stopGeneration,
+            scope,
+          ))),
+          variables: Object.freeze(variables.map((variable) => this.#variableView(
+            selection.sessionRef,
+            freshState.stopGeneration,
+            variable,
+          ))),
+        });
+        return this.#boundedReferenceResult(result, ["frames", "scopes", "variables"]);
+      },
+      this.#queueOptions(deadline, signal),
+    );
   }
 
   async #evaluate(
@@ -916,32 +1141,61 @@ export class ToolDispatcher {
     clientId: string,
     signal?: AbortSignal,
   ): Promise<unknown> {
+    const toolName = explicit
+      ? "unity_debug_evaluate_explicit"
+      : "unity_debug_evaluate_safe";
     const client = this.#clientState(clientId);
     this.#assertRequestAuthorized(clientId, client, signal);
     const selection = this.#trackedSelection(input.sessionRef, clientId);
-    const operation = async () => {
-      this.#assertRequestAuthorized(clientId, client, signal);
-      const context = this.#stoppedContext(selection.sessionRef);
-      const frameId = this.#references.resolve<number>(
-        input.frameRef,
-        selection.sessionRef,
-        context.state.stopGeneration,
-        "frame",
-      );
-      const evaluation = explicit
-        ? await this.#dap.evaluateExplicit(context.session, frameId, input.expression)
-        : await this.#dap.evaluateSafe(context.session, frameId, input.expression);
-      this.#assertRequestAuthorized(clientId, client, signal);
-      const freshState = this.#recheckStopped(context);
-      return this.#evaluationView(
-        selection.sessionRef,
-        freshState,
-        evaluation,
-      );
-    };
-    return explicit
-      ? this.#queue.write(selection.sessionRef, operation)
-      : this.#queue.read(selection.sessionRef, operation);
+    this.#assertSessionNotIsolated(selection.sessionRef, toolName);
+    const deadline = this.#toolDeadline();
+    // Unity Debugger Pure evaluates both "hover" and "repl" with getter/method
+    // invocation enabled, so serialize all evaluations through the write lane.
+    return this.#queue.write(
+      selection.sessionRef,
+      async () => {
+        this.#assertRequestAuthorized(clientId, client, signal);
+        this.#assertSessionNotIsolated(selection.sessionRef, toolName);
+        const context = this.#stoppedContext(selection.sessionRef);
+        const frameId = this.#references.resolve<number>(
+          input.frameRef,
+          selection.sessionRef,
+          context.state.stopGeneration,
+          "frame",
+        );
+        const dapOptions = this.#dapOptions(
+          selection.sessionRef,
+          toolName,
+          deadline,
+          signal,
+        );
+        const evaluation = explicit
+          ? await this.#dap.evaluateExplicit(
+            context.session,
+            frameId,
+            input.expression,
+            dapOptions,
+          )
+          : await this.#dap.evaluateSafe(
+            context.session,
+            frameId,
+            input.expression,
+            dapOptions,
+          );
+        this.#assertRequestAuthorized(clientId, client, signal);
+        this.#assertSessionNotUncertainOrTerminating(
+          selection.sessionRef,
+          toolName,
+        );
+        const freshState = this.#recheckStopped(context);
+        return this.#evaluationView(
+          selection.sessionRef,
+          freshState,
+          evaluation,
+        );
+      },
+      this.#queueOptions(deadline, signal),
+    );
   }
 
   async #pause(
@@ -952,50 +1206,77 @@ export class ToolDispatcher {
     const client = this.#clientState(clientId);
     this.#assertRequestAuthorized(clientId, client, signal);
     const selection = this.#trackedSelection(input.sessionRef, clientId);
-    return this.#queue.write(selection.sessionRef, async () => {
-      this.#assertRequestAuthorized(clientId, client, signal);
-      const session = this.#sessions.resolveDebugSession(
-        this.#sessions.selectForInspection(selection.sessionRef),
-      );
-      const state = this.#currentState(session);
-      this.#syncState(selection.sessionRef, state);
-      this.#assertControlPhase(selection.sessionRef, state, "running");
-      emitDiagnostic(this.#diagnostics, "control.thread_lookup", {
-        sessionRef: selection.sessionRef,
-        command: "pause",
-        reason: "pause_initial",
-      });
-      const threads = await this.#dap.threads(session);
-      this.#assertRequestAuthorized(clientId, client, signal);
-      this.#recheckControlState(selection.sessionRef, session, state, "running");
-      const thread = threads[0];
-      if (thread === undefined) {
-        throw new Error("Debugger did not return a pausable thread.");
-      }
-      await this.#runSessionControlWithThreadRetry({
-        sessionRef: selection.sessionRef,
-        session,
-        state,
-        expectedPhase: "running",
-        command: "pause",
-        threadId: thread.id,
-        threadSource: "threads",
-        invalidateReferences: false,
-        clientId,
-        client,
-        signal,
-        send: (targetThreadId) => this.#dap.pause(session, targetThreadId),
-      });
-      this.#assertRequestAuthorized(clientId, client, signal);
-      const completion = this.#completeControl(
-        selection.sessionRef,
-        session,
-      );
-      return Object.freeze({
-        ...this.#resultMetadata(selection.sessionRef, completion.state),
-        transitioning: completion.transitioning,
-      });
-    });
+    this.#assertSessionNotIsolated(selection.sessionRef, "unity_debug_pause");
+    const deadline = this.#toolDeadline();
+    return this.#queue.write(
+      selection.sessionRef,
+      async () => {
+        this.#assertRequestAuthorized(clientId, client, signal);
+        this.#assertSessionNotIsolated(selection.sessionRef, "unity_debug_pause");
+        const session = this.#sessions.resolveDebugSession(
+          this.#sessions.selectForInspection(selection.sessionRef),
+        );
+        const state = this.#currentState(session);
+        this.#syncState(selection.sessionRef, state);
+        this.#assertControlPhase(selection.sessionRef, state, "running");
+        emitDiagnostic(this.#diagnostics, "control.thread_lookup", {
+          sessionRef: selection.sessionRef,
+          command: "pause",
+          reason: "pause_initial",
+        });
+        const threads = await this.#dap.threads(
+          session,
+          this.#dapOptions(
+            selection.sessionRef,
+            "unity_debug_pause",
+            deadline,
+            signal,
+          ),
+        );
+        this.#assertRequestAuthorized(clientId, client, signal);
+        this.#recheckControlState(selection.sessionRef, session, state, "running");
+        const thread = threads[0];
+        if (thread === undefined) {
+          throw new Error("Debugger did not return a pausable thread.");
+        }
+        await this.#runSessionControlWithThreadRetry({
+          sessionRef: selection.sessionRef,
+          toolName: "unity_debug_pause",
+          session,
+          state,
+          expectedPhase: "running",
+          command: "pause",
+          threadId: thread.id,
+          threadSource: "threads",
+          invalidateReferences: false,
+          clientId,
+          client,
+          deadline,
+          signal,
+          send: (targetThreadId) =>
+            this.#dap.pause(
+              session,
+              targetThreadId,
+              this.#dapOptions(
+                selection.sessionRef,
+                "unity_debug_pause",
+                deadline,
+                signal,
+              ),
+            ),
+        });
+        this.#assertRequestAuthorized(clientId, client, signal);
+        const completion = this.#completeControl(
+          selection.sessionRef,
+          session,
+        );
+        return Object.freeze({
+          ...this.#resultMetadata(selection.sessionRef, completion.state),
+          transitioning: completion.transitioning,
+        });
+      },
+      this.#queueOptions(deadline, signal),
+    );
   }
 
   async #resume(
@@ -1004,119 +1285,156 @@ export class ToolDispatcher {
     clientId: string,
     signal?: AbortSignal,
   ): Promise<unknown> {
+    const toolName = operation === "continue"
+      ? "unity_debug_continue"
+      : "unity_debug_step";
     const client = this.#clientState(clientId);
     this.#assertRequestAuthorized(clientId, client, signal);
     const selection = this.#trackedSelection(input.sessionRef, clientId);
-    return this.#queue.write(selection.sessionRef, async () => {
-      this.#assertRequestAuthorized(clientId, client, signal);
-      const session = this.#sessions.resolveDebugSession(
-        this.#sessions.selectForInspection(selection.sessionRef),
-      );
-      const state = this.#currentState(session);
-      this.#syncState(selection.sessionRef, state);
-      this.#assertControlPhase(selection.sessionRef, state, "stopped");
-      const dapCommand = operation === "continue"
-        ? "continue"
-        : operation === "in"
-        ? "stepIn"
-        : operation === "over"
-        ? "next"
-        : "stepOut";
-      let threadId = validPositiveHandle(state.threadId) ? state.threadId : undefined;
-      let threadSource: "state" | "threads_fallback" = "state";
-      if (operation !== "continue") {
-        // Stepping is tied to the stopped thread's execution context; fail closed
-        // instead of guessing an arbitrary thread when the stopped thread is unavailable.
-        if (threadId === undefined) {
-          emitDiagnostic(this.#diagnostics, "control.step_rejected", {
-            sessionRef: selection.sessionRef,
-            command: dapCommand,
-            reason: "stopped_thread_unavailable",
-          });
-          throw stepThreadUnavailableError();
-        }
+    this.#assertSessionNotIsolated(selection.sessionRef, toolName);
+    const deadline = this.#toolDeadline();
+    return this.#queue.write(
+      selection.sessionRef,
+      async () => {
         this.#assertRequestAuthorized(clientId, client, signal);
-        this.#recheckControlState(selection.sessionRef, session, state, "stopped");
-        emitDiagnostic(this.#diagnostics, "control.request", {
-          sessionRef: selection.sessionRef,
-          command: dapCommand,
-          threadId,
-          threadSource,
-          retry: false,
-        });
-        const transition = this.#beginControlTransition(selection.sessionRef, state);
-        this.#references.invalidate(selection.sessionRef);
-        try {
-          if (operation === "in") {
-            await this.#dap.stepIn(session, threadId);
-          } else if (operation === "over") {
-            await this.#dap.next(session, threadId);
-          } else {
-            await this.#dap.stepOut(session, threadId);
-          }
-        } catch (error) {
-          this.#clearFailedTransition(selection.sessionRef, transition);
-          if (isThreadUnavailableDapError(error)) {
+        this.#assertSessionNotIsolated(selection.sessionRef, toolName);
+        const session = this.#sessions.resolveDebugSession(
+          this.#sessions.selectForInspection(selection.sessionRef),
+        );
+        const state = this.#currentState(session);
+        this.#syncState(selection.sessionRef, state);
+        this.#assertControlPhase(selection.sessionRef, state, "stopped");
+        const dapCommand = operation === "continue"
+          ? "continue"
+          : operation === "in"
+          ? "stepIn"
+          : operation === "over"
+          ? "next"
+          : "stepOut";
+        let threadId = validPositiveHandle(state.threadId) ? state.threadId : undefined;
+        let threadSource: "state" | "threads_fallback" = "state";
+        if (operation !== "continue") {
+          // Stepping is tied to the stopped thread's execution context; fail closed
+          // instead of guessing an arbitrary thread when the stopped thread is unavailable.
+          if (threadId === undefined) {
             emitDiagnostic(this.#diagnostics, "control.step_rejected", {
               sessionRef: selection.sessionRef,
               command: dapCommand,
-              reason: "adapter_thread_unavailable",
-              threadId,
+              reason: "stopped_thread_unavailable",
             });
+            throw stepThreadUnavailableError();
           }
-          throw error;
-        }
-      } else {
-        if (threadId === undefined) {
-          emitDiagnostic(this.#diagnostics, "control.thread_lookup", {
-            sessionRef: selection.sessionRef,
-            command: "continue",
-            reason: "state_thread_missing",
-          });
-          const threads = await this.#dap.threads(session);
           this.#assertRequestAuthorized(clientId, client, signal);
           this.#recheckControlState(selection.sessionRef, session, state, "stopped");
-          threadId = threads[0]?.id;
-          threadSource = "threads_fallback";
-        }
-        if (threadId === undefined) {
-          throw new Error("Debugger did not return a resumable thread.");
+          emitDiagnostic(this.#diagnostics, "control.request", {
+            sessionRef: selection.sessionRef,
+            command: dapCommand,
+            threadId,
+            threadSource,
+            retry: false,
+          });
+          const transition = this.#beginControlTransition(selection.sessionRef, state);
+          this.#references.invalidate(selection.sessionRef);
+          const dapOptions = this.#dapOptions(
+            selection.sessionRef,
+            toolName,
+            deadline,
+            signal,
+          );
+          try {
+            if (operation === "in") {
+              await this.#dap.stepIn(session, threadId, dapOptions);
+            } else if (operation === "over") {
+              await this.#dap.next(session, threadId, dapOptions);
+            } else {
+              await this.#dap.stepOut(session, threadId, dapOptions);
+            }
+          } catch (error) {
+            this.#clearFailedTransition(selection.sessionRef, transition);
+            if (isThreadUnavailableDapError(error)) {
+              emitDiagnostic(this.#diagnostics, "control.step_rejected", {
+                sessionRef: selection.sessionRef,
+                command: dapCommand,
+                reason: "adapter_thread_unavailable",
+                threadId,
+              });
+            }
+            throw error;
+          }
+        } else {
+          if (threadId === undefined) {
+            emitDiagnostic(this.#diagnostics, "control.thread_lookup", {
+              sessionRef: selection.sessionRef,
+              command: "continue",
+              reason: "state_thread_missing",
+            });
+            const threads = await this.#dap.threads(
+              session,
+              this.#dapOptions(
+                selection.sessionRef,
+                toolName,
+                deadline,
+                signal,
+              ),
+            );
+            this.#assertRequestAuthorized(clientId, client, signal);
+            this.#recheckControlState(selection.sessionRef, session, state, "stopped");
+            threadId = threads[0]?.id;
+            threadSource = "threads_fallback";
+          }
+          if (threadId === undefined) {
+            throw new Error("Debugger did not return a resumable thread.");
+          }
+          this.#assertRequestAuthorized(clientId, client, signal);
+          this.#recheckControlState(selection.sessionRef, session, state, "stopped");
+          await this.#runSessionControlWithThreadRetry({
+            sessionRef: selection.sessionRef,
+            toolName,
+            session,
+            state,
+            expectedPhase: "stopped",
+            command: "continue",
+            threadId,
+            threadSource,
+            invalidateReferences: true,
+            clientId,
+            client,
+            deadline,
+            signal,
+            send: (targetThreadId) =>
+              this.#dap.continue(
+                session,
+                targetThreadId,
+                this.#dapOptions(
+                  selection.sessionRef,
+                  toolName,
+                  deadline,
+                  signal,
+                ),
+              ),
+          });
         }
         this.#assertRequestAuthorized(clientId, client, signal);
-        this.#recheckControlState(selection.sessionRef, session, state, "stopped");
-        await this.#runSessionControlWithThreadRetry({
-          sessionRef: selection.sessionRef,
+        const completion = this.#completeControl(
+          selection.sessionRef,
           session,
-          state,
-          expectedPhase: "stopped",
-          command: "continue",
-          threadId,
-          threadSource,
-          invalidateReferences: true,
-          clientId,
-          client,
-          signal,
-          send: (targetThreadId) => this.#dap.continue(session, targetThreadId),
-        });
-      }
-      this.#assertRequestAuthorized(clientId, client, signal);
-      const completion = this.#completeControl(
-        selection.sessionRef,
-        session,
-      );
-      const result: Record<string, unknown> = {
-        ...this.#resultMetadata(selection.sessionRef, completion.state),
-        transitioning: completion.transitioning,
-      };
-      if (operation !== "continue") {
-        result.kind = operation;
-      }
-      return Object.freeze(result);
-    });
+        );
+        const result: Record<string, unknown> = {
+          ...this.#resultMetadata(selection.sessionRef, completion.state),
+          transitioning: completion.transitioning,
+        };
+        if (operation !== "continue") {
+          result.kind = operation;
+        }
+        return Object.freeze(result);
+      },
+      this.#queueOptions(deadline, signal),
+    );
   }
 
   async #runSessionControlWithThreadRetry(options: Readonly<{
     sessionRef: string;
+    toolName: ToolName;
     session: vscode.DebugSession;
     state: DebugSessionState;
     expectedPhase: "running" | "stopped";
@@ -1126,6 +1444,7 @@ export class ToolDispatcher {
     invalidateReferences: boolean;
     clientId: string;
     client: ClientState;
+    deadline: number;
     signal?: AbortSignal;
     send: (targetThreadId: number) => Promise<void>;
   }>): Promise<void> {
@@ -1166,7 +1485,15 @@ export class ToolDispatcher {
       });
       let refreshedThreads: readonly DapThread[];
       try {
-        refreshedThreads = await this.#dap.threads(options.session);
+        refreshedThreads = await this.#dap.threads(
+          options.session,
+          this.#dapOptions(
+            options.sessionRef,
+            options.toolName,
+            options.deadline,
+            options.signal,
+          ),
+        );
       } catch (refreshError) {
         emitDiagnostic(this.#diagnostics, "control.retry", {
           sessionRef: options.sessionRef,
@@ -1352,11 +1679,16 @@ export class ToolDispatcher {
 
   #afterInspectionAwait(
     context: StoppedContext,
+    toolName: ToolName,
     clientId: string,
     client: ClientState,
     signal?: AbortSignal,
   ): DebugSessionState {
     this.#assertRequestAuthorized(clientId, client, signal);
+    this.#assertSessionNotUncertainOrTerminating(
+      context.selection.sessionRef,
+      toolName,
+    );
     return this.#recheckStopped(context);
   }
 
@@ -1434,6 +1766,17 @@ export class ToolDispatcher {
           sessionRef,
         });
       }
+    }
+    this.#abortSessionRequests(sessionRef);
+    this.#sessionAbortControllers.delete(sessionRef);
+    const hadIsolation = this.#sessionIsolationKind(sessionRef);
+    this.#terminatingSessions.delete(sessionRef);
+    this.#dapHealthBySessionRef.delete(sessionRef);
+    if (hadIsolation !== undefined) {
+      emitDiagnostic(this.#diagnostics, "dap.session_isolation_cleared", {
+        sessionRef,
+        previousIsolation: hadIsolation,
+      });
     }
     this.#references.invalidate(sessionRef);
     this.#observedStates.delete(sessionRef);
@@ -1876,6 +2219,16 @@ export class ToolDispatcher {
     }
     if (matching.attached.length === 1) {
       const selection = matching.attached[0]!;
+      const isolation = this.#sessionIsolationKind(selection.sessionRef);
+      if (isolation !== undefined) {
+        emitDiagnostic(this.#diagnostics, "start_configuration.blocked_isolated", {
+          sessionRef: selection.sessionRef,
+          isolation,
+          request: configuration.request,
+          explicitEndPoint: configuration.explicitEndPoint,
+        });
+        throw isolatedExistingSessionError(isolation);
+      }
       const status = this.#attachedStatus(selection);
       this.#assertRequestAuthorized(clientId, client, signal);
       this.#rememberSelection(client, selection.sessionRef);
@@ -1885,8 +2238,19 @@ export class ToolDispatcher {
       });
     }
     if (matching.starting.length === 1) {
+      const startingSelection = matching.starting[0]!;
+      const isolation = this.#sessionIsolationKind(startingSelection.sessionRef);
+      if (isolation !== undefined) {
+        emitDiagnostic(this.#diagnostics, "start_configuration.blocked_isolated", {
+          sessionRef: startingSelection.sessionRef,
+          isolation,
+          request: configuration.request,
+          explicitEndPoint: configuration.explicitEndPoint,
+        });
+        throw isolatedExistingSessionError(isolation);
+      }
       emitDiagnostic(this.#diagnostics, "start_configuration.already_starting", {
-        sessionRef: matching.starting[0]!.sessionRef,
+        sessionRef: startingSelection.sessionRef,
         request: configuration.request,
         explicitEndPoint: configuration.explicitEndPoint,
       });
@@ -2698,6 +3062,341 @@ export class ToolDispatcher {
       throw workspaceUntrustedError();
     }
   }
+
+  #toolDeadline(): number {
+    return this.#now() + this.#toolDeadlineMs;
+  }
+
+  #queueOptions(
+    deadline: number,
+    signal?: AbortSignal,
+  ): QueueEnqueueOptions {
+    return Object.freeze({
+      signal,
+      timeoutMs: Math.max(0, deadline - this.#now()),
+      onTimeout: () => dapQueueTimeoutError(),
+      onCancel: () => cancelledError(),
+    });
+  }
+
+  #dapOptions(
+    sessionRef: string,
+    toolName: ToolName,
+    deadline: number,
+    signal?: AbortSignal,
+  ): DapRequestOptions {
+    return Object.freeze({
+      signal,
+      sessionSignal: this.#sessionSignal(sessionRef),
+      timeoutMs: Math.max(0, deadline - this.#now()),
+      sessionRef,
+      beforeDispatch: () => {
+        this.#assertSessionNotIsolated(sessionRef, toolName);
+      },
+      onOrphaned: (orphan: OrphanedDapRequest) => {
+        this.#recordOrphanedRequest(sessionRef, orphan);
+      },
+    });
+  }
+
+  #sessionSignal(sessionRef: string): AbortSignal {
+    let controller = this.#sessionAbortControllers.get(sessionRef);
+    if (controller === undefined) {
+      controller = new AbortController();
+      this.#sessionAbortControllers.set(sessionRef, controller);
+    }
+    return controller.signal;
+  }
+
+  #abortSessionRequests(sessionRef: string): void {
+    const controller = this.#sessionAbortControllers.get(sessionRef);
+    if (controller !== undefined && !controller.signal.aborted) {
+      controller.abort();
+    }
+  }
+
+  #sessionIsolationKind(sessionRef: string): SessionIsolationKind | undefined {
+    if (this.#terminatingSessions.has(sessionRef)) {
+      return "terminating";
+    }
+    const health = this.#dapHealthBySessionRef.get(sessionRef);
+    if (health === undefined) {
+      return undefined;
+    }
+    if (health.mutationUncertain) {
+      return "mutation_uncertain";
+    }
+    if (health.orphanedReads.size > 0) {
+      return "read_in_flight";
+    }
+    return undefined;
+  }
+
+  #assertSessionNotIsolated(sessionRef: string, toolName: ToolName): void {
+    const isolation = this.#sessionIsolationKind(sessionRef);
+    if (isolation === undefined) {
+      return;
+    }
+    emitDiagnostic(this.#diagnostics, "dap.session_blocked_isolated", {
+      sessionRef,
+      tool: toolName,
+      isolation,
+    });
+    if (isolation === "terminating") {
+      throw sessionTerminatingError();
+    }
+    if (isolation === "mutation_uncertain") {
+      throw sessionMutationUncertainError();
+    }
+    throw sessionReadInFlightError();
+  }
+
+  #assertSessionNotUncertainOrTerminating(
+    sessionRef: string,
+    toolName: ToolName,
+  ): void {
+    const isolation = this.#sessionIsolationKind(sessionRef);
+    if (isolation === "terminating") {
+      emitDiagnostic(this.#diagnostics, "dap.session_blocked_isolated", {
+        sessionRef,
+        tool: toolName,
+        isolation,
+      });
+      throw sessionTerminatingError();
+    }
+    if (isolation === "mutation_uncertain") {
+      emitDiagnostic(this.#diagnostics, "dap.session_blocked_isolated", {
+        sessionRef,
+        tool: toolName,
+        isolation,
+      });
+      throw sessionMutationUncertainError();
+    }
+  }
+
+  /**
+   * Guards MCP-initiated breakpoint mutations (add_breakpoint / remove_breakpoint)
+   * because VS Code broadcasts breakpoint edits as DAP setBreakpoints requests to
+   * live sessions. Applies only to MCP calls (cannot block IDE or other extensions)
+   * and still allows pre-configuring breakpoints when no live session exists.
+   */
+  #assertNoIsolatedOrTerminatingSession(toolName: ToolName): void {
+    let blocked: Readonly<{ sessionRef: string; isolation: SessionIsolationKind }> | undefined;
+    for (const selection of this.#sessions.list()) {
+      const isolation = this.#sessionIsolationKind(selection.sessionRef);
+      if (isolation === undefined) {
+        continue;
+      }
+      if (
+        blocked === undefined ||
+        isolationSeverity(isolation) > isolationSeverity(blocked.isolation)
+      ) {
+        blocked = Object.freeze({ sessionRef: selection.sessionRef, isolation });
+      }
+    }
+    if (blocked === undefined) {
+      return;
+    }
+    emitDiagnostic(this.#diagnostics, "dap.session_blocked_isolated", {
+      sessionRef: blocked.sessionRef,
+      tool: toolName,
+      isolation: blocked.isolation,
+      scope: "mcp_breakpoint_change",
+    });
+    if (blocked.isolation === "terminating") {
+      throw sessionTerminatingError();
+    }
+    if (blocked.isolation === "mutation_uncertain") {
+      throw sessionMutationUncertainError();
+    }
+    throw sessionReadInFlightError();
+  }
+
+  #recordOrphanedRequest(
+    sessionRef: string,
+    orphan: OrphanedDapRequest,
+  ): void {
+    let health = this.#dapHealthBySessionRef.get(sessionRef);
+    if (health === undefined) {
+      health = {
+        orphanedReads: new Set<symbol>(),
+        mutationUncertain: false,
+      };
+      this.#dapHealthBySessionRef.set(sessionRef, health);
+    }
+    if (orphan.category === "read") {
+      const token = Symbol(orphan.command);
+      health.orphanedReads.add(token);
+      emitDiagnostic(this.#diagnostics, "dap.session_isolated", {
+        sessionRef,
+        isolation: health.mutationUncertain
+          ? "mutation_uncertain"
+          : "read_in_flight",
+        command: orphan.command,
+        category: orphan.category,
+        reason: orphan.reason,
+        orphanedReadCount: health.orphanedReads.size,
+      });
+      const trackedHealth = health;
+      void orphan.settled.then((outcome) => {
+        if (this.#dapHealthBySessionRef.get(sessionRef) !== trackedHealth) {
+          return;
+        }
+        trackedHealth.orphanedReads.delete(token);
+        if (
+          trackedHealth.orphanedReads.size === 0 &&
+          !trackedHealth.mutationUncertain
+        ) {
+          this.#dapHealthBySessionRef.delete(sessionRef);
+          emitDiagnostic(this.#diagnostics, "dap.session_recovered", {
+            sessionRef,
+            command: orphan.command,
+            outcome,
+            remainingOrphanedReads: 0,
+          });
+        }
+      });
+      return;
+    }
+    health.mutationUncertain = true;
+    emitDiagnostic(this.#diagnostics, "dap.session_isolated", {
+      sessionRef,
+      isolation: "mutation_uncertain",
+      command: orphan.command,
+      category: orphan.category,
+      reason: orphan.reason,
+      orphanedReadCount: health.orphanedReads.size,
+    });
+  }
+
+  #clearTerminationToken(sessionRef: string, token: symbol): void {
+    if (this.#terminatingSessions.get(sessionRef) === token) {
+      this.#terminatingSessions.delete(sessionRef);
+    }
+  }
+
+  #awaitStopDebugging(
+    sessionRef: string,
+    liveSession: vscode.DebugSession,
+    terminationToken: symbol,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const startedAt = this.#now();
+    let stopPromise: Promise<void>;
+    try {
+      stopPromise = Promise.resolve(this.#debug.stopDebugging(liveSession));
+    } catch (error) {
+      this.#clearTerminationToken(sessionRef, terminationToken);
+      return Promise.reject(error);
+    }
+
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+
+      const cleanup = (): void => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        signal?.removeEventListener("abort", onAbort);
+      };
+
+      const onTimeout = (): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        emitDiagnostic(this.#diagnostics, "disconnect.timeout", {
+          sessionRef,
+          timeoutMs: this.#stopDebuggingTimeoutMs,
+          elapsedMs: Math.max(0, this.#now() - startedAt),
+        });
+        reject(stopDebuggingTimeoutError());
+      };
+
+      const onAbort = (): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        emitDiagnostic(this.#diagnostics, "disconnect.cancelled", {
+          sessionRef,
+          dispatched: true,
+          elapsedMs: Math.max(0, this.#now() - startedAt),
+        });
+        reject(stopDebuggingCancelledError());
+      };
+
+      stopPromise.then(
+        () => {
+          // Do NOT clear the termination token when stopDebugging resolves:
+          // VS Code may resolve stopDebugging before the adapter emits
+          // terminated or onDidTerminateDebugSession removes the session.
+          // #cleanupSessionRuntime(sessionRef) releases the token once actual
+          // session removal is observed.
+          if (settled) {
+            emitDiagnostic(this.#diagnostics, "disconnect.late_settled", {
+              sessionRef,
+              outcome: "resolved",
+              elapsedMs: Math.max(0, this.#now() - startedAt),
+            });
+            return;
+          }
+          settled = true;
+          cleanup();
+          resolve();
+        },
+        (error: unknown) => {
+          // Release only the terminating token so stopDebugging can be retried;
+          // any existing DAP isolation (e.g. mutation_uncertain) remains intact.
+          this.#clearTerminationToken(sessionRef, terminationToken);
+          if (settled) {
+            emitDiagnostic(this.#diagnostics, "disconnect.late_settled", {
+              sessionRef,
+              outcome: "rejected",
+              elapsedMs: Math.max(0, this.#now() - startedAt),
+            });
+            return;
+          }
+          settled = true;
+          cleanup();
+          reject(error);
+        },
+      );
+
+      if (signal !== undefined) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      timer = setTimeout(onTimeout, this.#stopDebuggingTimeoutMs);
+    });
+  }
+}
+
+function isolationSeverity(kind: SessionIsolationKind): number {
+  if (kind === "terminating") {
+    return 3;
+  }
+  if (kind === "mutation_uncertain") {
+    return 2;
+  }
+  return 1;
+}
+
+function positiveDurationOrDefault(
+  value: number | undefined,
+  fallback: number,
+): number {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return value;
+  }
+  return fallback;
 }
 
 function collectOpaqueReferences(

@@ -30,7 +30,7 @@ const EXPECTED_ANNOTATIONS = Object.freeze({
   unity_debug_scopes: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, ...OPEN_WORLD_CLOSED },
   unity_debug_variables: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, ...OPEN_WORLD_CLOSED },
   unity_debug_snapshot: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, ...OPEN_WORLD_CLOSED },
-  unity_debug_evaluate_safe: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, ...OPEN_WORLD_CLOSED },
+  unity_debug_evaluate_safe: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, ...OPEN_WORLD_CLOSED },
   unity_debug_evaluate_explicit: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, ...OPEN_WORLD_CLOSED },
   unity_debug_pause: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, ...OPEN_WORLD_CLOSED },
   unity_debug_continue: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, ...OPEN_WORLD_CLOSED },
@@ -253,6 +253,10 @@ describe("Unity debugger MCP tool catalog", () => {
     expect(stack?.inputSchema.properties).not.toHaveProperty("threadId");
     const threads = listed.tools.find(({ name }) => name === "unity_debug_threads");
     expect(JSON.stringify(threads?.outputSchema)).not.toMatch(/threadId|sessionId|frameId|variablesReference/);
+    const evaluateSafe = listed.tools.find(({ name }) => name === "unity_debug_evaluate_safe");
+    expect(evaluateSafe?.description).toContain("hover");
+    expect(evaluateSafe?.description).toContain("side effects");
+    expect(evaluateSafe?.description).not.toContain("without permitting target code execution");
 
     const strictStatus = TOOL_DEFINITIONS.find(({ name }) => name === "unity_debug_status")!.successSchema;
     const strictThreads = TOOL_DEFINITIONS.find(({ name }) => name === "unity_debug_threads")!.successSchema;

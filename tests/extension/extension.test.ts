@@ -788,8 +788,11 @@ describe("MCP companion extension composition", () => {
       "dap.lifecycle_response",
       "dap.stopped_event",
       "selection.auto_selected",
+      "dap.request",
+      "dap.response",
       "control.thread_lookup",
       "control.request",
+      "dap.response",
       "adapter.control_response_failed",
     ]);
     expect(diagnostics.find((entry) => entry.event === "dap.stopped_event")?.details).toMatchObject({
@@ -1216,6 +1219,163 @@ describe("MCP companion extension composition", () => {
     expect(listed.sessions).toHaveLength(1);
     expect(listed.sessions[0]!.sessionRef).not.toBe(firstStatus.session.sessionRef);
     expect(listed.sessions[0]!.state).toBe("running");
+
+    await runtime.dispose();
+  });
+
+  it("logs sanitized dap.request and dap.response diagnostics for threads, stackTrace, setBreakpoints, and evaluate without leaking request bodies or sensitive values", async () => {
+    const diagnostics: Array<{ event: string; details?: Record<string, unknown> }> = [];
+    const active = session("secret-session-for-dap-trace");
+    const setup = harness({
+      diagnostics: (event, details) => { diagnostics.push({ event, details }); },
+    });
+    const runtime = await activateWithDependencies(setup.context, setup.boundary);
+
+    const tracker = await setup.listeners.tracker!.createDebugAdapterTracker(
+      active as unknown as vscode.DebugSession,
+    );
+    tracker!.onDidSendMessage?.({
+      type: "response",
+      command: "attach",
+      success: true,
+    });
+
+    // External extension or IDE sends threads / stackTrace while running, plus setBreakpoints & evaluate with sensitive data.
+    tracker!.onWillReceiveMessage?.({
+      seq: 101,
+      type: "request",
+      command: "threads",
+      arguments: {},
+    });
+    tracker!.onWillReceiveMessage?.({
+      seq: 102,
+      type: "request",
+      command: "stackTrace",
+      arguments: { threadId: 7, startFrame: 0, levels: 20 },
+    });
+    tracker!.onWillReceiveMessage?.({
+      seq: 103,
+      type: "request",
+      command: "setBreakpoints",
+      arguments: {
+        source: { path: "C:\\secret\\MyMod\\SecretPatch.cs" },
+        breakpoints: [{ line: 42, condition: "apiKey == \"super-secret-token\"" }],
+      },
+    });
+    tracker!.onWillReceiveMessage?.({
+      seq: 104,
+      type: "request",
+      command: "evaluate",
+      arguments: {
+        frameId: 1,
+        expression: "secretPassword == \"hunter2\"",
+        context: "hover",
+      },
+    });
+
+    tracker!.onDidSendMessage?.({
+      type: "response",
+      request_seq: 101,
+      command: "threads",
+      success: true,
+      body: { threads: [{ id: 7, name: "Main Thread" }] },
+    });
+    tracker!.onDidSendMessage?.({
+      type: "response",
+      request_seq: 102,
+      command: "stackTrace",
+      success: false,
+      message: "Timeout reading stack at C:\\secret\\MyMod\\SecretPatch.cs",
+    });
+    tracker!.onDidSendMessage?.({
+      type: "response",
+      request_seq: 103,
+      command: "setBreakpoints",
+      success: true,
+      body: { breakpoints: [{ verified: true, source: { path: "C:\\secret\\MyMod\\SecretPatch.cs" } }] },
+    });
+    tracker!.onDidSendMessage?.({
+      type: "response",
+      request_seq: 104,
+      command: "evaluate",
+      success: false,
+      message: "Failed evaluating secretPassword == \"hunter2\"",
+    });
+
+    const dapRequests = diagnostics.filter((entry) => entry.event === "dap.request");
+    const dapResponses = diagnostics.filter((entry) => entry.event === "dap.response");
+
+    expect(dapRequests.map((entry) => ({
+      command: entry.details?.command,
+      requestSeq: entry.details?.requestSeq,
+      phase: entry.details?.phase,
+      pendingCount: entry.details?.pendingCount,
+    }))).toEqual([
+      { command: "threads", requestSeq: 101, phase: "running", pendingCount: 1 },
+      { command: "stackTrace", requestSeq: 102, phase: "running", pendingCount: 2 },
+      { command: "setBreakpoints", requestSeq: 103, phase: "running", pendingCount: 3 },
+      { command: "evaluate", requestSeq: 104, phase: "running", pendingCount: 4 },
+    ]);
+
+    expect(dapResponses.map((entry) => ({
+      command: entry.details?.command,
+      requestSeq: entry.details?.requestSeq,
+      success: entry.details?.success,
+      pendingCount: entry.details?.pendingCount,
+      hasElapsed: typeof entry.details?.requestElapsedMs === "number",
+    }))).toEqual([
+      { command: "threads", requestSeq: 101, success: true, pendingCount: 3, hasElapsed: true },
+      { command: "stackTrace", requestSeq: 102, success: false, pendingCount: 2, hasElapsed: true },
+      { command: "setBreakpoints", requestSeq: 103, success: true, pendingCount: 1, hasElapsed: true },
+      { command: "evaluate", requestSeq: 104, success: false, pendingCount: 0, hasElapsed: true },
+    ]);
+
+    const serialized = JSON.stringify(diagnostics);
+    expect(serialized).not.toContain("SecretPatch.cs");
+    expect(serialized).not.toContain("super-secret-token");
+    expect(serialized).not.toContain("secretPassword");
+    expect(serialized).not.toContain("hunter2");
+    expect(serialized).not.toContain("secret-session-for-dap-trace");
+
+    await runtime.dispose();
+  });
+
+  it("unblocks an in-flight DAP request immediately with NOT_ATTACHED when the session terminates", async () => {
+    const active = session("hang-until-terminated");
+    active.customRequest.mockImplementation(
+      () => new Promise<unknown>(() => undefined),
+    );
+    const setup = harness();
+    const runtime = await activateWithDependencies(setup.context, setup.boundary);
+    const bridge = setup.bridge();
+
+    const tracker = await setup.listeners.tracker!.createDebugAdapterTracker(
+      active as unknown as vscode.DebugSession,
+    );
+    tracker!.onDidSendMessage?.({
+      type: "response",
+      command: "attach",
+      success: true,
+    });
+    tracker!.onDidSendMessage?.({
+      type: "event",
+      event: "stopped",
+      body: { reason: "breakpoint", threadId: 7 },
+    });
+
+    const pendingThreads = request(bridge, "unity_debug_threads", {});
+    await Promise.resolve();
+    await Promise.resolve();
+
+    tracker!.onDidSendMessage?.({
+      type: "event",
+      event: "terminated",
+      body: {},
+    });
+
+    await expect(pendingThreads).rejects.toMatchObject({
+      code: "NOT_ATTACHED",
+    });
 
     await runtime.dispose();
   });
