@@ -21,15 +21,19 @@ import {
   EVALUATE_SAFE_INPUT_SCHEMA,
   EXCEPTION_BREAKPOINT_MODE_SCHEMA,
   LIST_BREAKPOINTS_INPUT_SCHEMA,
+  LIST_CONFIGURATIONS_INPUT_SCHEMA,
+  LIST_SESSIONS_INPUT_SCHEMA,
   LIST_TARGETS_INPUT_SCHEMA,
   OPAQUE_REFERENCE_SCHEMA,
   PAUSE_INPUT_SCHEMA,
   REMOVE_BREAKPOINT_INPUT_SCHEMA,
   SCOPES_INPUT_SCHEMA,
+  SELECT_SESSION_INPUT_SCHEMA,
   SESSION_REF_SCHEMA,
   SET_EXCEPTION_BREAKPOINTS_INPUT_SCHEMA,
   SNAPSHOT_INPUT_SCHEMA,
   STACK_TRACE_INPUT_SCHEMA,
+  START_CONFIGURATION_INPUT_SCHEMA,
   STATUS_INPUT_SCHEMA,
   STEP_INPUT_SCHEMA,
   THREADS_INPUT_SCHEMA,
@@ -80,6 +84,22 @@ const EVENT_OUTPUT_SCHEMA = z.string().superRefine((value, context) => {
   if (Buffer.byteLength(value, "utf8") > MAX_EVENT_OUTPUT_LENGTH) {
     context.addIssue({ code: "custom", message: "Event output exceeds its byte limit." });
   }
+});
+
+const SESSION_SUMMARY_SCHEMA = z.strictObject({
+  sessionRef: SESSION_REF_SCHEMA,
+  tracked: z.boolean(),
+  name: NON_EMPTY_DISPLAY_SCHEMA,
+  workspaceRoot: NON_EMPTY_STRING_SCHEMA,
+  state: DEBUG_STATE_SCHEMA,
+  truncated: z.literal(true).optional(),
+});
+
+const LAUNCH_CONFIGURATION_SCHEMA = z.strictObject({
+  workspaceRoot: NON_EMPTY_STRING_SCHEMA,
+  name: NON_EMPTY_DISPLAY_SCHEMA,
+  request: z.enum(["attach", "launch"]),
+  explicitEndPoint: z.boolean(),
 });
 
 const TARGET_SCHEMA = z.strictObject({
@@ -246,6 +266,21 @@ const RESULT_SCHEMAS = Object.freeze({
     session: TRACKED_SESSION_SELECTION_SCHEMA,
     reused: z.boolean(),
   }),
+  unity_debug_list_sessions: z.strictObject({
+    sessions: z.array(SESSION_SUMMARY_SCHEMA),
+    ...COLLECTION_TRUNCATION_SHAPE,
+  }),
+  unity_debug_select_session: ATTACHED_STATUS_SCHEMA.extend({
+    session: TRACKED_SESSION_SELECTION_SCHEMA,
+  }),
+  unity_debug_list_configurations: z.strictObject({
+    configurations: z.array(LAUNCH_CONFIGURATION_SCHEMA),
+    ...COLLECTION_TRUNCATION_SHAPE,
+  }),
+  unity_debug_start_configuration: ATTACHED_STATUS_SCHEMA.extend({
+    session: TRACKED_SESSION_SELECTION_SCHEMA,
+    reused: z.boolean(),
+  }),
   unity_debug_status: STATUS_OUTPUT_SCHEMA,
   unity_debug_disconnect: z.strictObject({
     sessionRef: SESSION_REF_SCHEMA,
@@ -332,6 +367,10 @@ const RESULT_SCHEMAS = Object.freeze({
 const INPUT_SCHEMAS = Object.freeze({
   unity_debug_list_targets: LIST_TARGETS_INPUT_SCHEMA,
   unity_debug_attach: ATTACH_INPUT_SCHEMA,
+  unity_debug_list_sessions: LIST_SESSIONS_INPUT_SCHEMA,
+  unity_debug_select_session: SELECT_SESSION_INPUT_SCHEMA,
+  unity_debug_list_configurations: LIST_CONFIGURATIONS_INPUT_SCHEMA,
+  unity_debug_start_configuration: START_CONFIGURATION_INPUT_SCHEMA,
   unity_debug_status: STATUS_INPUT_SCHEMA,
   unity_debug_disconnect: DISCONNECT_INPUT_SCHEMA,
   unity_debug_list_breakpoints: LIST_BREAKPOINTS_INPUT_SCHEMA,
@@ -354,7 +393,11 @@ const INPUT_SCHEMAS = Object.freeze({
 const DESCRIPTIONS = Object.freeze({
   unity_debug_list_targets: "List debugger targets in the current trusted workspace.",
   unity_debug_attach: "Attach to a target returned by the latest target listing.",
-  unity_debug_status: "Read the normalized state of a selected debugger session.",
+  unity_debug_list_sessions: "List Unity Debugger Pure sessions in the current trusted workspace.",
+  unity_debug_select_session: "Select an existing debugger session for this client without starting, stopping, or changing its execution.",
+  unity_debug_list_configurations: "List Unity Debugger Pure launch configurations from the current trusted workspace.",
+  unity_debug_start_configuration: "Run a named Unity Debugger Pure launch configuration through VS Code, including its preLaunchTask and any other configured launch actions, then select the tracked session.",
+  unity_debug_status: "Read the normalized state of the selected debugger session. A client with no selection uses the only tracked session in the trusted workspace; multiple sessions are not chosen automatically.",
   unity_debug_disconnect: "Release a selection or explicitly terminate its debug session.",
   unity_debug_list_breakpoints: "List workspace breakpoints and MCP ownership metadata.",
   unity_debug_add_breakpoint: "Add an MCP-owned source breakpoint.",
@@ -375,6 +418,8 @@ const DESCRIPTIONS = Object.freeze({
 
 const READ_ONLY = new Set<ToolName>([
   "unity_debug_list_targets",
+  "unity_debug_list_sessions",
+  "unity_debug_list_configurations",
   "unity_debug_status",
   "unity_debug_list_breakpoints",
   "unity_debug_threads",
@@ -395,6 +440,7 @@ const DESTRUCTIVE = new Set<ToolName>([
 ]);
 
 const IDEMPOTENT_MUTATIONS = new Set<ToolName>([
+  "unity_debug_select_session",
   "unity_debug_set_exception_breakpoints",
 ]);
 
@@ -594,6 +640,20 @@ function successSummary(name: ToolName, result: Record<string, unknown>): string
       summary = result.reused === true
         ? "Selected an existing Unity debugger session."
         : "Started and selected a Unity debugger session.";
+      break;
+    case "unity_debug_list_sessions":
+      summary = `Found ${arrayLength(result.sessions)} debugger sessions.`;
+      break;
+    case "unity_debug_select_session":
+      summary = "Selected an existing Unity debugger session.";
+      break;
+    case "unity_debug_list_configurations":
+      summary = `Found ${arrayLength(result.configurations)} debugger configurations.`;
+      break;
+    case "unity_debug_start_configuration":
+      summary = result.reused === true
+        ? "Selected an existing Unity debugger session for this configuration."
+        : "Started and selected a Unity debugger configuration.";
       break;
     case "unity_debug_status":
       summary = result.session === null

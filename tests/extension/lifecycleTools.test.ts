@@ -465,6 +465,7 @@ describe("ToolDispatcher lifecycle tools", () => {
     });
 
     await expect(attaching).rejects.toMatchObject({ code: "CANCELLED" });
+    sessions.register(debugSession("second-tracked-session"), true);
     await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toEqual({
       session: null,
       state: "not-attached",
@@ -836,9 +837,9 @@ describe("ToolDispatcher lifecycle tools", () => {
     expect(stopDebugging).not.toHaveBeenCalled();
   });
 
-  it("clears selections and target capabilities on bridge disconnect", async () => {
+  it("clears target capabilities on bridge disconnect and lets a new client auto-select", async () => {
     const { dispatcher, sessions, startAttach } = harness();
-    sessions.register(debugSession("live-session"), true);
+    const selection = sessions.register(debugSession("live-session"), true)!;
     await listTargets(dispatcher);
     await dispatcher.call(
       "unity_debug_attach",
@@ -848,10 +849,9 @@ describe("ToolDispatcher lifecycle tools", () => {
 
     dispatcher.onDisconnect("client-1");
 
-    await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toEqual({
-      session: null,
-      state: "not-attached",
-      eventSequence: 0,
+    await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toMatchObject({
+      session: { sessionRef: selection.sessionRef, tracked: true },
+      state: "starting",
     });
     await expect(
       dispatcher.call("unity_debug_attach", { targetId: firstTarget.targetId }, "client-1"),

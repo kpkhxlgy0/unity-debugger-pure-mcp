@@ -30,14 +30,28 @@ import type {
   StartedDebugSession,
 } from "../dependencyAdapter.js";
 import {
+  type LaunchConfigurationSource,
+  type UnityLaunchConfiguration,
+  parseUnityLaunchConfigurations,
+  readWorkspaceLaunchText,
+} from "../debug/launchConfigurations.js";
+import {
+  ambiguousConfigurationError,
+  ambiguousSessionError,
   ambiguousTargetError,
   attachFailedError,
   cancelledError,
+  configurationNotFoundError,
+  configurationStartFailedError,
+  configurationWorkspaceNotAllowedError,
+  launchConfigurationError,
   noTargetError,
   notAttachedError,
   notStoppedError,
   reloadingError,
   sanitizedToolError,
+  sessionTrackingTimeoutError,
+  sessionWorkspaceNotAllowedError,
   sideEffectsNotAllowedError,
   staleReferenceError,
   targetWorkspaceNotAllowedError,
@@ -51,13 +65,17 @@ import {
   EVALUATE_EXPLICIT_INPUT_SCHEMA,
   EVALUATE_SAFE_INPUT_SCHEMA,
   LIST_BREAKPOINTS_INPUT_SCHEMA,
+  LIST_CONFIGURATIONS_INPUT_SCHEMA,
+  LIST_SESSIONS_INPUT_SCHEMA,
   LIST_TARGETS_INPUT_SCHEMA,
   PAUSE_INPUT_SCHEMA,
   REMOVE_BREAKPOINT_INPUT_SCHEMA,
   SCOPES_INPUT_SCHEMA,
+  SELECT_SESSION_INPUT_SCHEMA,
   SET_EXCEPTION_BREAKPOINTS_INPUT_SCHEMA,
   SNAPSHOT_INPUT_SCHEMA,
   STACK_TRACE_INPUT_SCHEMA,
+  START_CONFIGURATION_INPUT_SCHEMA,
   STATUS_INPUT_SCHEMA,
   STEP_INPUT_SCHEMA,
   THREADS_INPUT_SCHEMA,
@@ -69,6 +87,7 @@ import {
   type ExceptionBreakpointMode,
   type ScopesInput,
   type StackTraceInput,
+  type StartConfigurationInput,
   type StepInput,
   type VariablesInput,
   type WaitForEventInput,
@@ -76,7 +95,9 @@ import {
 import { boundedCollectionResult } from "./resultBudget.js";
 
 const DEFAULT_CLIENT_ID = "default";
+const DEBUG_TYPE = "unity-debugger-pure";
 const TARGET_CAPABILITY_TTL_MS = 60_000;
+const DEFAULT_SESSION_TRACK_TIMEOUT_MS = 5_000;
 const ATTACH_QUEUE_KEY = "\0unity-debugger-pure-mcp/attach";
 
 interface TargetCapabilities {
@@ -87,9 +108,16 @@ interface TargetCapabilities {
 interface ClientState {
   active: boolean;
   selectionRef?: string;
+  releasedSessionRef?: string;
   targets?: TargetCapabilities;
   targetOperation?: object;
 }
+
+type ImplicitSelection =
+  | { readonly kind: "selected"; readonly selection: SessionSelection }
+  | { readonly kind: "none" }
+  | { readonly kind: "ambiguous" }
+  | { readonly kind: "stale"; readonly error: unknown };
 
 interface ObservedSessionState {
   readonly phase: DebugSessionState["phase"];
@@ -134,6 +162,10 @@ export interface WorkspaceTools {
 
 export interface DebugTools {
   stopDebugging(session: vscode.DebugSession): PromiseLike<void>;
+  startDebugging?(
+    workspaceRoot: string,
+    configurationName: string,
+  ): PromiseLike<boolean>;
 }
 
 export interface ToolDispatcherOptions {
@@ -149,6 +181,8 @@ export interface ToolDispatcherOptions {
   readonly references?: ReferenceStore;
   readonly dap?: DapGateway;
   readonly eventsForSession?: (sessionRef: string) => EventBuffer | undefined;
+  readonly launchConfigurations?: LaunchConfigurationSource;
+  readonly sessionTrackTimeoutMs?: number;
   readonly now?: () => number;
 }
 
@@ -178,8 +212,12 @@ export class ToolDispatcher {
   readonly #references: ReferenceStore;
   readonly #dap: DapGateway;
   readonly #eventsForSession: (sessionRef: string) => EventBuffer | undefined;
+  readonly #launchConfigurations: LaunchConfigurationSource;
+  readonly #sessionTrackTimeoutMs: number;
   readonly #now: () => number;
   readonly #clients = new Map<string, ClientState>();
+  readonly #sessionWaiters = new Set<() => void>();
+  readonly #sessionWaitCancels = new Set<() => void>();
   readonly #observedStates = new Map<string, ObservedSessionState>();
   readonly #controlTransitions = new Map<string, ControlTransition>();
 
@@ -194,6 +232,11 @@ export class ToolDispatcher {
     this.#references = options.references ?? new ReferenceStore();
     this.#dap = options.dap ?? new DapGateway();
     this.#eventsForSession = options.eventsForSession ?? (() => undefined);
+    this.#launchConfigurations = options.launchConfigurations ?? {
+      read: readWorkspaceLaunchText,
+    };
+    this.#sessionTrackTimeoutMs = options.sessionTrackTimeoutMs
+      ?? DEFAULT_SESSION_TRACK_TIMEOUT_MS;
     this.#now = options.now ?? Date.now;
   }
 
@@ -218,6 +261,24 @@ export class ToolDispatcher {
         case "unity_debug_attach":
           return await this.#attach(
             ATTACH_INPUT_SCHEMA.parse(input),
+            clientId,
+            signal,
+          );
+        case "unity_debug_list_sessions":
+          LIST_SESSIONS_INPUT_SCHEMA.parse(input);
+          return this.#listSessions();
+        case "unity_debug_select_session":
+          return this.#selectSession(
+            SELECT_SESSION_INPUT_SCHEMA.parse(input),
+            clientId,
+            signal,
+          );
+        case "unity_debug_list_configurations":
+          LIST_CONFIGURATIONS_INPUT_SCHEMA.parse(input);
+          return await this.#listConfigurations(signal);
+        case "unity_debug_start_configuration":
+          return await this.#startConfiguration(
+            START_CONFIGURATION_INPUT_SCHEMA.parse(input),
             clientId,
             signal,
           );
@@ -338,6 +399,7 @@ export class ToolDispatcher {
     if (state !== undefined) {
       state.active = false;
       state.selectionRef = undefined;
+      state.releasedSessionRef = undefined;
       state.targets = undefined;
       state.targetOperation = undefined;
       this.#clients.delete(clientId);
@@ -352,6 +414,8 @@ export class ToolDispatcher {
       this.#syncState(selection.sessionRef, this.#currentState(session));
     } catch {
       this.#cleanupSessionRuntime(sessionRef);
+    } finally {
+      this.#notifySessionWaiters();
     }
   }
 
@@ -487,7 +551,7 @@ export class ToolDispatcher {
 
     const status = this.#attachedStatus(selection);
     this.#assertRequestAuthorized(clientId, client, signal);
-    client.selectionRef = selection.sessionRef;
+    this.#rememberSelection(client, selection.sessionRef);
     return Object.freeze({
       ...status,
       reused,
@@ -501,21 +565,11 @@ export class ToolDispatcher {
     if (input.sessionRef !== undefined) {
       return this.#attachedStatus(this.#sessions.select(input.sessionRef));
     }
-    const client = this.#clients.get(clientId);
-    const cached = client?.selectionRef;
-    if (cached === undefined) {
-      return notAttachedStatus();
+    const resolved = this.#resolveImplicitSelection(clientId);
+    if (resolved.kind === "selected") {
+      return this.#attachedStatus(resolved.selection);
     }
-    let selection: SessionSelection;
-    try {
-      selection = this.#sessions.select(cached);
-    } catch {
-      if (client !== undefined) {
-        client.selectionRef = undefined;
-      }
-      return notAttachedStatus();
-    }
-    return this.#attachedStatus(selection);
+    return notAttachedStatus();
   }
 
   async #disconnect(
@@ -531,9 +585,7 @@ export class ToolDispatcher {
     const selection = this.#requiredSelection(input.sessionRef, clientId);
     if (!input.terminateSession) {
       this.#sessions.resolveDebugSession(selection);
-      if (client.selectionRef === selection.sessionRef) {
-        client.selectionRef = undefined;
-      }
+      this.#releaseSelection(client, selection.sessionRef);
       return Object.freeze({
         sessionRef: selection.sessionRef,
         terminated: false,
@@ -546,11 +598,8 @@ export class ToolDispatcher {
       const liveSession = this.#sessions.resolveDebugSession(current);
       this.#assertRequestAuthorized(clientId, client, signal);
       await this.#debug.stopDebugging(liveSession);
-      if (
-        this.#isCurrentClient(clientId, client) &&
-        client.selectionRef === selection.sessionRef
-      ) {
-        client.selectionRef = undefined;
+      if (this.#isCurrentClient(clientId, client)) {
+        this.#releaseSelection(client, selection.sessionRef);
       }
       return Object.freeze({
         sessionRef: selection.sessionRef,
@@ -1344,23 +1393,427 @@ export class ToolDispatcher {
     if (explicitSessionRef !== undefined) {
       return this.#sessions.select(explicitSessionRef);
     }
-    const client = this.#clients.get(clientId);
-    const cached = client?.selectionRef;
-    if (cached === undefined) {
-      throw notAttachedError();
+    const resolved = this.#resolveImplicitSelection(clientId);
+    if (resolved.kind === "selected") {
+      return resolved.selection;
     }
-    try {
-      return this.#sessions.select(cached);
-    } catch (error) {
-      if (client !== undefined) {
+    if (resolved.kind === "stale") {
+      throw resolved.error;
+    }
+    if (resolved.kind === "ambiguous") {
+      throw ambiguousSessionError();
+    }
+    throw notAttachedError();
+  }
+
+  #resolveImplicitSelection(clientId: string): ImplicitSelection {
+    const client = this.#clients.get(clientId);
+    if (client?.selectionRef !== undefined) {
+      try {
+        return Object.freeze({
+          kind: "selected",
+          selection: this.#sessions.select(client.selectionRef),
+        });
+      } catch (error) {
         client.selectionRef = undefined;
+        return Object.freeze({ kind: "stale", error });
+      }
+    }
+
+    this.#forgetReleasedSession(client);
+    const eligible = this.#eligibleTrackedSessions();
+    if (
+      eligible.length === 1 &&
+      client?.releasedSessionRef === eligible[0]?.sessionRef
+    ) {
+      return Object.freeze({ kind: "none" });
+    }
+    if (eligible.length === 1) {
+      const selection = eligible[0]!;
+      this.#rememberSelection(this.#clientState(clientId), selection.sessionRef);
+      return Object.freeze({ kind: "selected", selection });
+    }
+    if (eligible.length > 1) {
+      return Object.freeze({ kind: "ambiguous" });
+    }
+    return Object.freeze({ kind: "none" });
+  }
+
+  #listSessions(): Readonly<Record<string, unknown>> {
+    const sessions = [];
+    for (const selection of this.#sessions.list()) {
+      const view = this.#accessibleSessionView(selection);
+      if (view !== undefined) {
+        sessions.push(view);
+      }
+    }
+    return boundedCollectionResult(
+      Object.freeze({ sessions: Object.freeze(sessions) }),
+      ["sessions"],
+    );
+  }
+
+  #selectSession(
+    input: Readonly<{ sessionRef: string }>,
+    clientId: string,
+    signal?: AbortSignal,
+  ): AttachedStatus {
+    const client = this.#clientState(clientId);
+    this.#assertRequestAuthorized(clientId, client, signal);
+    const selection = this.#sessions.select(input.sessionRef);
+    const session = this.#sessions.resolveDebugSession(selection);
+    if (!this.#sessionWorkspaceAllowed(session)) {
+      throw sessionWorkspaceNotAllowedError();
+    }
+    this.#sessions.selectForInspection(selection.sessionRef);
+    this.#assertRequestAuthorized(clientId, client, signal);
+    this.#rememberSelection(client, selection.sessionRef);
+    return this.#attachedStatus(selection);
+  }
+
+  async #listConfigurations(
+    signal?: AbortSignal,
+  ): Promise<Readonly<Record<string, unknown>>> {
+    const configurations = [];
+    for (const configuration of await this.#readLaunchConfigurations(signal)) {
+      configurations.push(publishedLaunchConfiguration(configuration));
+    }
+    return boundedCollectionResult(
+      Object.freeze({ configurations: Object.freeze(configurations) }),
+      ["configurations"],
+    );
+  }
+
+  async #startConfiguration(
+    input: StartConfigurationInput,
+    clientId: string,
+    signal?: AbortSignal,
+  ): Promise<Readonly<AttachedStatus & { readonly reused: boolean }>> {
+    const client = this.#clientState(clientId);
+    this.#assertRequestAuthorized(clientId, client, signal);
+    return this.#queue.write(ATTACH_QUEUE_KEY, async () =>
+      this.#startConfigurationUnderGate(input, clientId, client, signal)
+    );
+  }
+
+  async #startConfigurationUnderGate(
+    input: StartConfigurationInput,
+    clientId: string,
+    client: ClientState,
+    signal?: AbortSignal,
+  ): Promise<Readonly<AttachedStatus & { readonly reused: boolean }>> {
+    this.#assertRequestAuthorized(clientId, client, signal);
+    const configuration = await this.#resolveLaunchConfiguration(input, signal);
+    this.#assertRequestAuthorized(clientId, client, signal);
+    const reusable = this.#certainlyMatchingSessions(configuration);
+    if (reusable.length > 1) {
+      throw ambiguousSessionError();
+    }
+    if (reusable.length === 1) {
+      const selection = reusable[0]!;
+      const status = this.#attachedStatus(selection);
+      this.#assertRequestAuthorized(clientId, client, signal);
+      this.#rememberSelection(client, selection.sessionRef);
+      return Object.freeze({
+        ...status,
+        reused: true,
+      });
+    }
+
+    const knownSessionRefs = new Set(
+      this.#sessions.list().map((selection) => selection.sessionRef),
+    );
+    let observed: Promise<SessionSelection> | undefined;
+    try {
+      // The timeout covers tracker registration after VS Code accepts the
+      // configuration. preLaunchTask and other launch actions stay inside
+      // startDebugging and are not cut short by that timeout.
+      const started = await this.#invokeStartDebugging(
+        configuration.workspaceRoot,
+        configuration.name,
+      );
+      this.#assertRequestAuthorized(clientId, client, signal);
+      if (started !== true) {
+        throw configurationStartFailedError();
+      }
+      observed = this.#waitForStartedSession(configuration, knownSessionRefs, signal);
+      const selection = await observed;
+      const status = this.#attachedStatus(selection);
+      this.#assertRequestAuthorized(clientId, client, signal);
+      this.#rememberSelection(client, selection.sessionRef);
+      return Object.freeze({
+        ...status,
+        reused: false,
+      });
+    } catch (error) {
+      this.#cancelSessionWaiters();
+      if (observed !== undefined) {
+        await observed.catch(() => undefined);
       }
       throw error;
     }
   }
 
+  async #readLaunchConfigurations(
+    signal?: AbortSignal,
+  ): Promise<readonly UnityLaunchConfiguration[]> {
+    const configurations: UnityLaunchConfiguration[] = [];
+    for (const workspaceRoot of this.#workspaceRoots()) {
+      this.#assertLaunchReadAllowed(signal);
+      let text: string | undefined;
+      try {
+        text = await this.#launchConfigurations.read(workspaceRoot);
+      } catch {
+        throw launchConfigurationError();
+      }
+      this.#assertLaunchReadAllowed(signal);
+      if (text === undefined) {
+        continue;
+      }
+      configurations.push(...parseUnityLaunchConfigurations(text, workspaceRoot));
+    }
+    return Object.freeze(configurations);
+  }
+
+  async #resolveLaunchConfiguration(
+    input: StartConfigurationInput,
+    signal?: AbortSignal,
+  ): Promise<UnityLaunchConfiguration> {
+    const requestedRoot = input.workspaceRoot === undefined
+      ? undefined
+      : this.#allowedWorkspaceRoot(input.workspaceRoot);
+    const matches = (await this.#readLaunchConfigurations(signal)).filter((configuration) => {
+      if (configuration.name !== input.name) {
+        return false;
+      }
+      return requestedRoot === undefined ||
+        canonicalPathKey(configuration.workspaceRoot) === canonicalPathKey(requestedRoot);
+    });
+    if (matches.length === 0) {
+      throw configurationNotFoundError();
+    }
+    if (matches.length > 1 || matches.some((configuration) => configuration.compoundName)) {
+      throw ambiguousConfigurationError();
+    }
+    return matches[0]!;
+  }
+
+  #certainlyMatchingSessions(
+    configuration: UnityLaunchConfiguration,
+  ): readonly SessionSelection[] {
+    if (!configuration.explicitEndPoint || configuration.endPoint === undefined) {
+      return Object.freeze([]);
+    }
+    const matches: SessionSelection[] = [];
+    for (const selection of this.#eligibleTrackedSessions()) {
+      let session: vscode.DebugSession;
+      try {
+        session = this.#sessions.resolveDebugSession(selection);
+      } catch {
+        continue;
+      }
+      if (sessionMatchesConfiguration(session, configuration, true)) {
+        matches.push(selection);
+      }
+    }
+    return Object.freeze(matches);
+  }
+
+  #waitForStartedSession(
+    configuration: UnityLaunchConfiguration,
+    knownSessionRefs: ReadonlySet<string>,
+    signal?: AbortSignal,
+  ): Promise<SessionSelection> {
+    const promise = new Promise<SessionSelection>((resolve, reject) => {
+      let settled = false;
+      const finish = (settle: () => void): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        this.#sessionWaiters.delete(evaluate);
+        this.#sessionWaitCancels.delete(cancel);
+        signal?.removeEventListener("abort", onAbort);
+        settle();
+      };
+      const cancel = (): void => finish(() => reject(cancelledError()));
+      const onAbort = (): void => cancel();
+      const evaluate = (): void => {
+        try {
+          const selection = this.#matchStartedSession(configuration, knownSessionRefs);
+          if (selection !== undefined) {
+            finish(() => resolve(selection));
+          }
+        } catch (error) {
+          finish(() => reject(error));
+        }
+      };
+      const timer = setTimeout(
+        () => finish(() => reject(sessionTrackingTimeoutError())),
+        this.#sessionTrackTimeoutMs,
+      );
+      this.#sessionWaiters.add(evaluate);
+      this.#sessionWaitCancels.add(cancel);
+      if (signal?.aborted === true) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+      evaluate();
+    });
+    promise.catch(() => undefined);
+    return promise;
+  }
+
+  #matchStartedSession(
+    configuration: UnityLaunchConfiguration,
+    knownSessionRefs: ReadonlySet<string>,
+  ): SessionSelection | undefined {
+    const matches: SessionSelection[] = [];
+    for (const selection of this.#sessions.list()) {
+      if (!selection.tracked || knownSessionRefs.has(selection.sessionRef)) {
+        continue;
+      }
+      let session: vscode.DebugSession;
+      try {
+        session = this.#sessions.resolveDebugSession(selection);
+      } catch {
+        continue;
+      }
+      if (sessionMatchesConfiguration(
+        session,
+        configuration,
+        configuration.explicitEndPoint,
+      )) {
+        matches.push(selection);
+      }
+    }
+    if (matches.length > 1) {
+      throw ambiguousSessionError();
+    }
+    return matches[0];
+  }
+
+  async #invokeStartDebugging(
+    workspaceRoot: string,
+    configurationName: string,
+  ): Promise<boolean> {
+    const startDebugging = this.#debug.startDebugging;
+    if (startDebugging === undefined) {
+      throw configurationStartFailedError();
+    }
+    return await startDebugging(workspaceRoot, configurationName);
+  }
+
+  #assertLaunchReadAllowed(signal?: AbortSignal): void {
+    if (signal?.aborted === true) {
+      throw cancelledError();
+    }
+    if (!this.#workspace.isTrusted()) {
+      throw workspaceUntrustedError();
+    }
+  }
+
+  #cancelSessionWaiters(): void {
+    for (const cancel of [...this.#sessionWaitCancels]) {
+      cancel();
+    }
+  }
+
+  #notifySessionWaiters(): void {
+    for (const waiter of [...this.#sessionWaiters]) {
+      try {
+        waiter();
+      } catch {
+        // Each waiter settles its own promise.
+      }
+    }
+  }
+
+  #accessibleSessionView(
+    selection: SessionSelection,
+  ): Readonly<Record<string, unknown>> | undefined {
+    let session: vscode.DebugSession;
+    try {
+      session = this.#sessions.resolveDebugSession(selection);
+    } catch {
+      return undefined;
+    }
+    const workspaceRoot = this.#canonicalSessionWorkspace(session);
+    if (workspaceRoot === undefined) {
+      return undefined;
+    }
+    const rawName = typeof session.name === "string" && session.name.length > 0
+      ? session.name
+      : DEBUG_TYPE;
+    const name = truncateDisplay(rawName);
+    const state = this.#attachedStatus(selection);
+    return Object.freeze({
+      sessionRef: selection.sessionRef,
+      tracked: selection.tracked,
+      name: name.value,
+      workspaceRoot,
+      state: state.state,
+      ...(name.truncated ? { truncated: true } : {}),
+    });
+  }
+
+  #sessionWorkspaceAllowed(session: vscode.DebugSession): boolean {
+    return this.#canonicalSessionWorkspace(session) !== undefined;
+  }
+
+  #canonicalSessionWorkspace(session: vscode.DebugSession): string | undefined {
+    const folder = session.workspaceFolder?.uri.fsPath;
+    if (folder === undefined) {
+      return undefined;
+    }
+    return workspaceRootMap(this.#workspaceRoots()).get(canonicalPathKey(folder));
+  }
+
+  #allowedWorkspaceRoot(workspaceRoot: string): string {
+    const current = workspaceRootMap(this.#workspaceRoots()).get(
+      canonicalPathKey(workspaceRoot),
+    );
+    if (current === undefined) {
+      throw configurationWorkspaceNotAllowedError();
+    }
+    return current;
+  }
+
+  #rememberSelection(client: ClientState, sessionRef: string): void {
+    client.selectionRef = sessionRef;
+    client.releasedSessionRef = undefined;
+  }
+
+  #releaseSelection(client: ClientState, sessionRef: string): void {
+    if (client.selectionRef === sessionRef) {
+      client.selectionRef = undefined;
+      client.releasedSessionRef = sessionRef;
+    }
+  }
+
+  #forgetReleasedSession(client: ClientState | undefined): void {
+    if (client?.releasedSessionRef === undefined) {
+      return;
+    }
+    try {
+      this.#sessions.select(client.releasedSessionRef);
+    } catch {
+      client.releasedSessionRef = undefined;
+    }
+  }
+
+  #eligibleTrackedSessions(): readonly SessionSelection[] {
+    return this.#trackedSessionsIn(undefined);
+  }
+
   #matchingTrackedSessions(workspaceRoot: string): readonly SessionSelection[] {
-    const expected = canonicalPathKey(workspaceRoot);
+    return this.#trackedSessionsIn(canonicalPathKey(workspaceRoot));
+  }
+
+  #trackedSessionsIn(expectedRoot: string | undefined): readonly SessionSelection[] {
+    const allowed = workspaceRootMap(this.#workspaceRoots());
     const result: SessionSelection[] = [];
     for (const selection of this.#sessions.list()) {
       if (!selection.tracked) {
@@ -1373,7 +1826,17 @@ export class ToolDispatcher {
         continue;
       }
       const candidateRoot = session.workspaceFolder?.uri.fsPath;
-      if (candidateRoot !== undefined && canonicalPathKey(candidateRoot) === expected) {
+      if (candidateRoot === undefined) {
+        continue;
+      }
+      const key = canonicalPathKey(candidateRoot);
+      if (expectedRoot !== undefined) {
+        if (key === expectedRoot) {
+          result.push(selection);
+        }
+        continue;
+      }
+      if (allowed.has(key)) {
         result.push(selection);
       }
     }
@@ -1476,6 +1939,65 @@ function notAttachedStatus(): NotAttachedStatus {
     state: "not-attached",
     eventSequence: 0,
   });
+}
+
+function publishedLaunchConfiguration(
+  configuration: UnityLaunchConfiguration,
+): Readonly<{
+  workspaceRoot: string;
+  name: string;
+  request: "attach" | "launch";
+  explicitEndPoint: boolean;
+}> {
+  return Object.freeze({
+    workspaceRoot: configuration.workspaceRoot,
+    name: configuration.name,
+    request: configuration.request,
+    explicitEndPoint: configuration.explicitEndPoint,
+  });
+}
+
+function sessionMatchesConfiguration(
+  session: vscode.DebugSession,
+  configuration: UnityLaunchConfiguration,
+  requireExplicitEndpoint: boolean,
+): boolean {
+  const record = asRecord(session.configuration);
+  if (
+    record === undefined ||
+    record.type !== DEBUG_TYPE ||
+    record.name !== configuration.name ||
+    record.request !== configuration.request
+  ) {
+    return false;
+  }
+  const folder = session.workspaceFolder?.uri.fsPath;
+  if (
+    folder === undefined ||
+    canonicalPathKey(folder) !== canonicalPathKey(configuration.workspaceRoot)
+  ) {
+    return false;
+  }
+  if (!requireExplicitEndpoint) {
+    return true;
+  }
+  return configuration.endPoint !== undefined &&
+    explicitEndpoint(record.endPoint) === configuration.endPoint;
+}
+
+function explicitEndpoint(value: unknown): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return undefined;
+  }
+  return value as Record<string, unknown>;
 }
 
 function canonicalPathKey(value: string): string {

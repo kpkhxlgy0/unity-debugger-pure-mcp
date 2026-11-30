@@ -3,6 +3,7 @@ import { z } from "zod";
 const MAX_REFERENCE_LENGTH = 256;
 const MAX_SOURCE_PATH_LENGTH = 4_096;
 const MAX_EXPRESSION_LENGTH = 4_096;
+export const MAX_CONFIGURATION_NAME_LENGTH = 1_024;
 
 export const OPAQUE_REFERENCE_SCHEMA = z.string().min(1).max(MAX_REFERENCE_LENGTH);
 export const TARGET_ID_SCHEMA = OPAQUE_REFERENCE_SCHEMA;
@@ -13,10 +14,26 @@ export const BREAKPOINT_CONDITION_SCHEMA = z.string().min(1).max(1_024);
 export const SOURCE_LINE_SCHEMA = z.number().int().positive().max(2_147_483_647);
 export const EXCEPTION_BREAKPOINT_MODE_SCHEMA = z.enum(["none", "uncaught", "all"]);
 
+export const CONFIGURATION_NAME_SCHEMA = z.string().min(1).max(MAX_CONFIGURATION_NAME_LENGTH);
+export const WORKSPACE_ROOT_INPUT_SCHEMA = z.string().min(1).max(MAX_SOURCE_PATH_LENGTH);
+
 export const LIST_TARGETS_INPUT_SCHEMA = z.object({}).strict();
 
 export const ATTACH_INPUT_SCHEMA = z.object({
   targetId: TARGET_ID_SCHEMA,
+}).strict();
+
+export const LIST_SESSIONS_INPUT_SCHEMA = z.object({}).strict();
+
+export const SELECT_SESSION_INPUT_SCHEMA = z.object({
+  sessionRef: SESSION_REF_SCHEMA,
+}).strict();
+
+export const LIST_CONFIGURATIONS_INPUT_SCHEMA = z.object({}).strict();
+
+export const START_CONFIGURATION_INPUT_SCHEMA = z.object({
+  name: CONFIGURATION_NAME_SCHEMA,
+  workspaceRoot: WORKSPACE_ROOT_INPUT_SCHEMA.optional(),
 }).strict();
 
 export const STATUS_INPUT_SCHEMA = z.object({
@@ -112,6 +129,10 @@ export const WAIT_FOR_EVENT_INPUT_SCHEMA = z.object({
 export const LIFECYCLE_AND_BREAKPOINT_INPUT_SCHEMAS = Object.freeze({
   unity_debug_list_targets: LIST_TARGETS_INPUT_SCHEMA,
   unity_debug_attach: ATTACH_INPUT_SCHEMA,
+  unity_debug_list_sessions: LIST_SESSIONS_INPUT_SCHEMA,
+  unity_debug_select_session: SELECT_SESSION_INPUT_SCHEMA,
+  unity_debug_list_configurations: LIST_CONFIGURATIONS_INPUT_SCHEMA,
+  unity_debug_start_configuration: START_CONFIGURATION_INPUT_SCHEMA,
   unity_debug_status: STATUS_INPUT_SCHEMA,
   unity_debug_disconnect: DISCONNECT_INPUT_SCHEMA,
   unity_debug_list_breakpoints: LIST_BREAKPOINTS_INPUT_SCHEMA,
@@ -120,6 +141,7 @@ export const LIFECYCLE_AND_BREAKPOINT_INPUT_SCHEMAS = Object.freeze({
   unity_debug_set_exception_breakpoints: SET_EXCEPTION_BREAKPOINTS_INPUT_SCHEMA,
 });
 
+export type StartConfigurationInput = z.infer<typeof START_CONFIGURATION_INPUT_SCHEMA>;
 export type AddBreakpointInput = z.infer<typeof ADD_BREAKPOINT_INPUT_SCHEMA>;
 export type ExceptionBreakpointMode = z.infer<typeof EXCEPTION_BREAKPOINT_MODE_SCHEMA>;
 export type StackTraceInput = z.infer<typeof STACK_TRACE_INPUT_SCHEMA>;

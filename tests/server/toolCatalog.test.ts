@@ -15,6 +15,10 @@ const OPEN_WORLD_CLOSED = { openWorldHint: false } as const;
 const EXPECTED_ANNOTATIONS = Object.freeze({
   unity_debug_list_targets: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, ...OPEN_WORLD_CLOSED },
   unity_debug_attach: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, ...OPEN_WORLD_CLOSED },
+  unity_debug_list_sessions: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, ...OPEN_WORLD_CLOSED },
+  unity_debug_select_session: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, ...OPEN_WORLD_CLOSED },
+  unity_debug_list_configurations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, ...OPEN_WORLD_CLOSED },
+  unity_debug_start_configuration: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, ...OPEN_WORLD_CLOSED },
   unity_debug_status: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, ...OPEN_WORLD_CLOSED },
   unity_debug_disconnect: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, ...OPEN_WORLD_CLOSED },
   unity_debug_list_breakpoints: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, ...OPEN_WORLD_CLOSED },
@@ -60,6 +64,47 @@ const SUCCESS_CASES = Object.freeze({
   },
   unity_debug_attach: {
     input: { targetId: "target-capability" },
+    result: {
+      session: { sessionRef: "opaque-session", tracked: true },
+      state: "running",
+      stopGeneration: 0,
+      eventSequence: 1,
+      reused: false,
+    },
+  },
+  unity_debug_list_sessions: {
+    input: {},
+    result: { sessions: [{
+      sessionRef: "opaque-session",
+      tracked: true,
+      name: "Attach to Unity",
+      workspaceRoot: "H:\\workspace\\Unity\\Tuanjie\\Projects\\MyGame",
+      state: "stopped",
+    }] },
+  },
+  unity_debug_select_session: {
+    input: { sessionRef: "opaque-session" },
+    result: {
+      session: { sessionRef: "opaque-session", tracked: true },
+      state: "stopped",
+      stopGeneration: 2,
+      eventSequence: 4,
+    },
+  },
+  unity_debug_list_configurations: {
+    input: {},
+    result: { configurations: [{
+      workspaceRoot: "H:\\workspace\\Unity\\Tuanjie\\Projects\\MyGame",
+      name: "Attach to Unity",
+      request: "attach",
+      explicitEndPoint: true,
+    }] },
+  },
+  unity_debug_start_configuration: {
+    input: {
+      name: "Attach to Unity",
+      workspaceRoot: "H:\\workspace\\Unity\\Tuanjie\\Projects\\MyGame",
+    },
     result: {
       session: { sessionRef: "opaque-session", tracked: true },
       state: "running",
@@ -186,7 +231,7 @@ async function connect(bridge: BridgeToolCaller): Promise<ConnectedFixture> {
 }
 
 describe("Unity debugger MCP tool catalog", () => {
-  it("registers the shared 19 names once, in order, with exact conservative annotations", async () => {
+  it("registers the shared tool names once, in order, with exact conservative annotations", async () => {
     const bridge: BridgeToolCaller = { callTool: vi.fn() };
     const { client } = await connect(bridge);
 
@@ -279,6 +324,8 @@ describe("Unity debugger MCP tool catalog", () => {
 
     const collectionTools = [
       "unity_debug_list_targets",
+      "unity_debug_list_sessions",
+      "unity_debug_list_configurations",
       "unity_debug_list_breakpoints",
       "unity_debug_threads",
       "unity_debug_stack_trace",

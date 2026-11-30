@@ -1,0 +1,696 @@
+import path from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import type * as vscode from "vscode";
+
+import { SessionCommandQueue } from "../../src/debug/commandQueue.js";
+import { SessionRegistry } from "../../src/debug/sessionRegistry.js";
+import type { DebugSessionState } from "../../src/debug/stateProjector.js";
+import type { PublicEditorTarget } from "../../src/dependencyAdapter.js";
+import { ToolDispatcher } from "../../src/tools/toolDispatcher.js";
+
+const firstRoot = "H:\\workspace\\MyGame";
+const secondRoot = "H:\\workspace\\OtherGame";
+const endpoint = "203.0.113.10:4242";
+const otherEndpoint = "203.0.113.11:4243";
+const configurationName = "Attach to game";
+
+const firstTarget: PublicEditorTarget = Object.freeze({
+  targetId: "target-1",
+  processId: 4312,
+  projectName: "MyGame",
+  workspaceRoot: firstRoot,
+  projectVersion: "2022.3.50f1",
+  source: "advertisement",
+});
+
+function configuration(options: {
+  readonly name?: string;
+  readonly request?: "attach" | "launch";
+  readonly endPoint?: string;
+} = {}): Record<string, unknown> {
+  return {
+    type: "unity-debugger-pure",
+    name: options.name ?? configurationName,
+    request: options.request ?? "attach",
+    ...(options.endPoint === undefined ? {} : { endPoint: options.endPoint }),
+  };
+}
+
+function debugSession(options: {
+  readonly id: string;
+  readonly workspaceRoot?: string | null;
+  readonly name?: string;
+  readonly configuration?: Record<string, unknown>;
+  readonly customRequest?: (command: string, args?: unknown) => PromiseLike<unknown>;
+}): vscode.DebugSession {
+  const workspaceRoot = options.workspaceRoot === undefined
+    ? firstRoot
+    : options.workspaceRoot;
+  return {
+    id: options.id,
+    type: "unity-debugger-pure",
+    name: options.name ?? configurationName,
+    ...(workspaceRoot === null ? {} : {
+      workspaceFolder: {
+        index: 0,
+        name: path.win32.basename(workspaceRoot),
+        uri: { fsPath: workspaceRoot },
+      },
+    }),
+    configuration: options.configuration ?? {},
+    customRequest: options.customRequest ?? vi.fn(async () => ({})),
+    getDebugProtocolBreakpoint: vi.fn(),
+  } as unknown as vscode.DebugSession;
+}
+
+function state(phase: DebugSessionState["phase"] = "stopped"): DebugSessionState {
+  return Object.freeze({ phase, stopGeneration: 2, eventSequence: 4 });
+}
+
+function launchDocument(entries: readonly Record<string, unknown>[], compounds: readonly Record<string, unknown>[] = []): string {
+  return JSON.stringify({
+    version: "0.2.0",
+    configurations: entries,
+    compounds,
+  });
+}
+
+function endpointLaunch(name = configurationName, target = endpoint): string {
+  return launchDocument([configuration({ name, endPoint: target })]);
+}
+
+interface HarnessOptions {
+  readonly trusted?: boolean;
+  readonly roots?: readonly string[];
+  readonly sessionTrackTimeoutMs?: number;
+}
+
+function harness(options: HarnessOptions = {}) {
+  let trusted = options.trusted ?? true;
+  let currentRoots = options.roots ?? [firstRoot, secondRoot];
+  let entropy = 1;
+  const sessions = new SessionRegistry(() => Buffer.alloc(16, entropy++));
+  const states = new Map<string, DebugSessionState>();
+  const launchFiles = new Map<string, string>();
+  const readLaunchConfiguration = vi.fn(async (workspaceRoot: string) =>
+    launchFiles.get(workspaceRoot)
+  );
+  const discoverTargets = vi.fn(async () => [firstTarget]);
+  const startAttach = vi.fn(async (targetId: string) => {
+    const session = debugSession({ id: `started-${targetId}` });
+    sessions.register(session, true);
+    states.set(session.id, state("starting"));
+    return { sessionId: session.id, targetId };
+  });
+  const startDebugging = vi.fn(async (
+    _workspaceRoot: string,
+    _configurationName: string,
+  ) => false);
+  const stopDebugging = vi.fn(async () => undefined);
+  const dispatcher = new ToolDispatcher({
+    dependency: { discoverTargets, startAttach },
+    sessions,
+    queue: new SessionCommandQueue(),
+    breakpoints: { list: () => [], add: () => ({ breakpointRef: "breakpoint-1" }), remove: () => undefined },
+    workspace: {
+      isTrusted: () => trusted,
+      roots: () => currentRoots,
+    },
+    debug: { stopDebugging, startDebugging },
+    stateForSession: (session) => states.get(session.id),
+    launchConfigurations: { read: readLaunchConfiguration },
+    sessionTrackTimeoutMs: options.sessionTrackTimeoutMs ?? 5_000,
+  });
+
+  function track(session: vscode.DebugSession, tracked = true) {
+    const selection = sessions.register(session, tracked)!;
+    states.set(session.id, states.get(session.id) ?? state());
+    dispatcher.onSessionStateChanged(selection.sessionRef);
+    return selection;
+  }
+
+  return {
+    dispatcher,
+    sessions,
+    states,
+    launchFiles,
+    readLaunchConfiguration,
+    discoverTargets,
+    startAttach,
+    startDebugging,
+    stopDebugging,
+    track,
+    setTrusted(value: boolean) {
+      trusted = value;
+    },
+  };
+}
+
+describe("existing debugger sessions", () => {
+  it("keeps the detached status when no tracked session exists", async () => {
+    const { dispatcher, track } = harness();
+    track(debugSession({ id: "untracked" }), false);
+
+    await expect(dispatcher.call("unity_debug_status", {})).resolves.toEqual({
+      session: null,
+      state: "not-attached",
+      eventSequence: 0,
+    });
+    await expect(dispatcher.call("unity_debug_threads", {})).rejects.toMatchObject({
+      code: "NOT_ATTACHED",
+    });
+  });
+
+  it("auto-selects the only tracked session and keeps that explicit selection", async () => {
+    const { dispatcher, track } = harness();
+    const selected = track(debugSession({ id: "f5-session", name: "Attach to game" }));
+
+    await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toMatchObject({
+      session: { sessionRef: selected.sessionRef, tracked: true },
+      state: "stopped",
+    });
+    const later = track(debugSession({ id: "second-session", name: "Other" }));
+
+    await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toMatchObject({
+      session: { sessionRef: selected.sessionRef },
+    });
+    expect(later.sessionRef).not.toBe(selected.sessionRef);
+    await expect(dispatcher.call("unity_debug_disconnect", {}, "client-1")).resolves.toEqual({
+      sessionRef: selected.sessionRef,
+      terminated: false,
+    });
+    await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toMatchObject({
+      session: null,
+      state: "not-attached",
+    });
+  });
+
+  it("does not choose one session when several tracked sessions exist", async () => {
+    const customRequest = vi.fn(async () => {
+      throw new Error("private debugger call");
+    });
+    const { dispatcher, track } = harness();
+    const first = track(debugSession({ id: "session-a", customRequest }));
+    const second = track(debugSession({ id: "session-b", customRequest }));
+
+    await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toEqual({
+      session: null,
+      state: "not-attached",
+      eventSequence: 0,
+    });
+    await expect(dispatcher.call("unity_debug_threads", {}, "client-1")).rejects.toMatchObject({
+      code: "AMBIGUOUS_TARGET",
+    });
+    expect(customRequest).not.toHaveBeenCalled();
+    await expect(dispatcher.call("unity_debug_status", {
+      sessionRef: second.sessionRef,
+    }, "client-1")).resolves.toMatchObject({
+      session: { sessionRef: second.sessionRef },
+    });
+    expect(first.tracked).toBe(true);
+  });
+
+  it("lists workspace sessions and selects one without changing execution", async () => {
+    const { dispatcher, track, startDebugging, stopDebugging } = harness();
+    const visible = track(debugSession({
+      id: "raw-vscode-session-id",
+      name: "Attach to game",
+    }));
+    track(debugSession({ id: "untracked-raw-id", name: "Starting" }), false);
+    const other = track(debugSession({ id: "other-raw-id", name: "Other game" }));
+    const outside = track(debugSession({
+      id: "outside-raw-id",
+      workspaceRoot: "C:\\private\\Other",
+      name: "Outside",
+    }));
+    track(debugSession({
+      id: "folderless-raw-id",
+      workspaceRoot: null,
+      name: "Folderless",
+    }));
+
+    const listed = await dispatcher.call("unity_debug_list_sessions", {}, "client-1");
+
+    expect(listed).toEqual({
+      sessions: [
+        {
+          sessionRef: visible.sessionRef,
+          tracked: true,
+          name: "Attach to game",
+          workspaceRoot: firstRoot,
+          state: "stopped",
+        },
+        {
+          sessionRef: expect.any(String),
+          tracked: false,
+          name: "Starting",
+          workspaceRoot: firstRoot,
+          state: "stopped",
+        },
+        {
+          sessionRef: other.sessionRef,
+          tracked: true,
+          name: "Other game",
+          workspaceRoot: firstRoot,
+          state: "stopped",
+        },
+      ],
+    });
+    expect(JSON.stringify(listed)).not.toContain("raw-vscode-session-id");
+    expect(JSON.stringify(listed)).not.toContain("outside-raw-id");
+    expect(JSON.stringify(listed)).not.toContain("C:\\\\private");
+    await expect(dispatcher.call("unity_debug_select_session", {
+      sessionRef: outside.sessionRef,
+    }, "client-2")).rejects.toMatchObject({ code: "WORKSPACE_NOT_ALLOWED" });
+    await expect(dispatcher.call("unity_debug_select_session", {
+      sessionRef: "missing-session",
+    }, "client-2")).rejects.toMatchObject({ code: "NOT_ATTACHED" });
+    const untrackedRef = (listed as { sessions: Array<{ sessionRef: string; tracked: boolean }> })
+      .sessions[1]!.sessionRef;
+    await expect(dispatcher.call("unity_debug_select_session", {
+      sessionRef: untrackedRef,
+    }, "client-2")).rejects.toMatchObject({ code: "SESSION_UNTRACKED" });
+
+    await expect(dispatcher.call("unity_debug_select_session", {
+      sessionRef: visible.sessionRef,
+    }, "client-2")).resolves.toMatchObject({
+      session: { sessionRef: visible.sessionRef, tracked: true },
+      state: "stopped",
+    });
+    expect(startDebugging).not.toHaveBeenCalled();
+    expect(stopDebugging).not.toHaveBeenCalled();
+    await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toMatchObject({
+      session: null,
+    });
+    await expect(dispatcher.call("unity_debug_status", {}, "client-2")).resolves.toMatchObject({
+      session: { sessionRef: visible.sessionRef },
+    });
+  });
+
+  it("auto-selects a replacement after the released session is gone", async () => {
+    const { dispatcher, sessions, track } = harness();
+    const original = debugSession({ id: "original" });
+    const selected = track(original);
+    await dispatcher.call("unity_debug_status", {}, "client-1");
+    await dispatcher.call("unity_debug_disconnect", {}, "client-1");
+    const replacement = track(debugSession({ id: "replacement", name: "Replacement" }));
+
+    await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toMatchObject({
+      session: null,
+    });
+    sessions.remove(original);
+    await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toMatchObject({
+      session: { sessionRef: replacement.sessionRef, tracked: true },
+    });
+    expect(selected.sessionRef).not.toBe(replacement.sessionRef);
+  });
+});
+
+describe("launch configuration tools", () => {
+  it("lists supported configurations without revealing endpoint text or unrelated entries", async () => {
+    const secret = "SECRET_NODE_PASSWORD";
+    const { dispatcher, launchFiles, readLaunchConfiguration } = harness();
+    launchFiles.set(firstRoot, `{
+      // comment
+      "configurations": [
+        {
+          "name": "${configurationName}",
+          "type": "unity-debugger-pure",
+          "request": "attach",
+          "endPoint": "${endpoint}",
+        },
+        {
+          "name": "Launch game",
+          "type": "unity-debugger-pure",
+          "request": "launch",
+        },
+        { "name": "Node", "type": "node", "request": "launch", "password": "${secret}" },
+        { "name": "Custom", "type": "unity-debugger-pure", "request": "custom" }
+      ],
+      "compounds": [
+        { "name": "Both", "configurations": ["${configurationName}", "Launch game"] }
+      ]
+    }`);
+    launchFiles.set(secondRoot, endpointLaunch(configurationName, otherEndpoint));
+
+    const listed = await dispatcher.call("unity_debug_list_configurations", {});
+
+    expect(listed).toEqual({
+      configurations: [
+        {
+          workspaceRoot: firstRoot,
+          name: configurationName,
+          request: "attach",
+          explicitEndPoint: true,
+        },
+        {
+          workspaceRoot: firstRoot,
+          name: "Launch game",
+          request: "launch",
+          explicitEndPoint: false,
+        },
+        {
+          workspaceRoot: secondRoot,
+          name: configurationName,
+          request: "attach",
+          explicitEndPoint: true,
+        },
+      ],
+    });
+    expect(JSON.stringify(listed)).not.toContain(endpoint);
+    expect(JSON.stringify(listed)).not.toContain(secret);
+    expect(JSON.stringify(listed)).not.toContain("Both");
+    expect(readLaunchConfiguration.mock.calls.map(([root]) => root)).toEqual([
+      firstRoot,
+      secondRoot,
+    ]);
+  });
+
+  it("does not read launch configurations or start debugging when the workspace is untrusted", async () => {
+    const { dispatcher, readLaunchConfiguration, startDebugging } = harness({ trusted: false });
+
+    await expect(dispatcher.call("unity_debug_list_configurations", {})).rejects.toMatchObject({
+      code: "WORKSPACE_UNTRUSTED",
+    });
+    await expect(dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    })).rejects.toMatchObject({ code: "WORKSPACE_UNTRUSTED" });
+    expect(readLaunchConfiguration).not.toHaveBeenCalled();
+    expect(startDebugging).not.toHaveBeenCalled();
+  });
+
+  it("hides launch file contents when the document cannot be read", async () => {
+    const { dispatcher, launchFiles } = harness({ roots: [firstRoot] });
+    launchFiles.set(firstRoot, `{ "secret": "SECRET_LAUNCH_TEXT"`);
+
+    const error = await dispatcher.call("unity_debug_list_configurations", {}).catch((value) => value);
+
+    expect(error).toMatchObject({
+      code: "DAP_FAILURE",
+      message: "The workspace launch configuration could not be read.",
+    });
+    expect(JSON.stringify(error)).not.toContain("SECRET_LAUNCH_TEXT");
+  });
+
+  it("starts one named configuration through VS Code and selects the tracked session", async () => {
+    const { dispatcher, launchFiles, sessions, startDebugging, track } = harness({
+      roots: [firstRoot],
+      sessionTrackTimeoutMs: 20,
+    });
+    launchFiles.set(firstRoot, endpointLaunch());
+    startDebugging.mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      track(debugSession({
+        id: "started-session",
+        name: configurationName,
+        configuration: configuration({ endPoint: endpoint }),
+      }));
+      return true;
+    });
+
+    const started = await dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-1") as { session: { sessionRef: string }; reused: boolean };
+
+    expect(startDebugging).toHaveBeenCalledTimes(1);
+    expect(startDebugging.mock.calls[0]).toEqual([firstRoot, configurationName]);
+    expect(started.reused).toBe(false);
+    expect(sessions.findBySessionId("started-session")?.sessionRef).toBe(started.session.sessionRef);
+    await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toMatchObject({
+      session: { sessionRef: started.session.sessionRef, tracked: true },
+    });
+  });
+
+  it("waits for delayed tracker registration and times out without selecting a session", async () => {
+    const { dispatcher, launchFiles, sessions, startDebugging, track } = harness({
+      roots: [firstRoot],
+      sessionTrackTimeoutMs: 300,
+    });
+    launchFiles.set(firstRoot, endpointLaunch());
+    const session = debugSession({
+      id: "delayed-session",
+      name: configurationName,
+      configuration: configuration({ endPoint: endpoint }),
+    });
+    let releaseStart: (() => void) | undefined;
+    startDebugging.mockImplementation(async () => {
+      sessions.register(session, false);
+      await new Promise<void>((resolve) => {
+        releaseStart = resolve;
+      });
+      return true;
+    });
+    const pending = dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-1");
+    await vi.waitFor(() => expect(releaseStart).toEqual(expect.any(Function)));
+    releaseStart!();
+    await new Promise((resolve) => setImmediate(resolve));
+    const selection = sessions.register(session, true)!;
+    dispatcher.onSessionStateChanged(selection.sessionRef);
+
+    await expect(pending).resolves.toMatchObject({
+      reused: false,
+      session: { sessionRef: selection.sessionRef, tracked: true },
+    });
+
+    startDebugging.mockResolvedValue(true);
+    await expect(dispatcher.call("unity_debug_start_configuration", {
+      name: "Missing",
+    }, "client-2")).rejects.toMatchObject({ code: "NO_TARGET" });
+    launchFiles.set(firstRoot, endpointLaunch("Fresh"));
+    await expect(dispatcher.call("unity_debug_start_configuration", {
+      name: "Fresh",
+    }, "client-2")).rejects.toMatchObject({ code: "TIMEOUT" });
+    track(debugSession({ id: "second-existing", name: "Other" }));
+    await expect(dispatcher.call("unity_debug_status", {}, "client-2")).resolves.toMatchObject({
+      session: null,
+    });
+  });
+
+  it("does not start when more than one tracked session has the same explicit endpoint", async () => {
+    const { dispatcher, launchFiles, startDebugging, track } = harness({ roots: [firstRoot] });
+    launchFiles.set(firstRoot, endpointLaunch());
+    track(debugSession({
+      id: "matching-a",
+      name: configurationName,
+      configuration: configuration({ endPoint: endpoint }),
+    }));
+    track(debugSession({
+      id: "matching-b",
+      name: configurationName,
+      configuration: configuration({ endPoint: endpoint }),
+    }));
+
+    await expect(dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-1")).rejects.toMatchObject({ code: "AMBIGUOUS_TARGET" });
+    expect(startDebugging).not.toHaveBeenCalled();
+  });
+
+  it("reuses one certain session and starts a new session when identity is not certain", async () => {
+    const certain = harness({ roots: [firstRoot] });
+    certain.launchFiles.set(firstRoot, endpointLaunch());
+    const existing = certain.track(debugSession({
+      id: "certain-session",
+      name: configurationName,
+      configuration: configuration({ endPoint: endpoint }),
+    }));
+    certain.track(debugSession({
+      id: "untracked-same-endpoint",
+      name: configurationName,
+      configuration: configuration({ endPoint: endpoint }),
+    }), false);
+
+    await expect(certain.dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-1")).resolves.toMatchObject({
+      reused: true,
+      session: { sessionRef: existing.sessionRef, tracked: true },
+    });
+    expect(certain.startDebugging).not.toHaveBeenCalled();
+
+    const discovered = harness({ roots: [firstRoot] });
+    discovered.launchFiles.set(firstRoot, launchDocument([configuration()]));
+    const oldSession = discovered.track(debugSession({
+      id: "same-name-no-endpoint",
+      name: configurationName,
+      configuration: configuration(),
+    }));
+    discovered.startDebugging.mockImplementation(async () => {
+      discovered.track(debugSession({
+        id: "newly-started",
+        name: configurationName,
+        configuration: configuration(),
+      }));
+      return true;
+    });
+
+    const started = await discovered.dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-1") as { session: { sessionRef: string }; reused: boolean };
+
+    expect(discovered.startDebugging).toHaveBeenCalledWith(firstRoot, configurationName);
+    expect(started.reused).toBe(false);
+    expect(started.session.sessionRef).not.toBe(oldSession.sessionRef);
+  });
+
+  it("does not reuse a same-workspace session whose endpoint differs", async () => {
+    const { dispatcher, launchFiles, startDebugging, track } = harness({ roots: [firstRoot] });
+    launchFiles.set(firstRoot, endpointLaunch());
+    const existing = track(debugSession({
+      id: "other-endpoint",
+      name: configurationName,
+      configuration: configuration({ endPoint: otherEndpoint }),
+    }));
+    startDebugging.mockImplementation(async () => {
+      track(debugSession({
+        id: "endpoint-match",
+        name: configurationName,
+        configuration: configuration({ endPoint: endpoint }),
+      }));
+      return true;
+    });
+
+    const started = await dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-1") as { session: { sessionRef: string }; reused: boolean };
+
+    expect(started.reused).toBe(false);
+    expect(started.session.sessionRef).not.toBe(existing.sessionRef);
+    expect(startDebugging).toHaveBeenCalledOnce();
+  });
+
+  it("requires a workspace root when the same name exists in more than one workspace", async () => {
+    const { dispatcher, launchFiles, startDebugging, track } = harness();
+    launchFiles.set(firstRoot, endpointLaunch());
+    launchFiles.set(secondRoot, endpointLaunch());
+    startDebugging.mockImplementation(async (workspaceRoot: string) => {
+      track(debugSession({
+        id: `started-${workspaceRoot}`,
+        workspaceRoot,
+        name: configurationName,
+        configuration: configuration({ endPoint: endpoint }),
+      }));
+      return true;
+    });
+
+    await expect(dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    })).rejects.toMatchObject({ code: "AMBIGUOUS_TARGET" });
+    expect(startDebugging).not.toHaveBeenCalled();
+    await expect(dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+      workspaceRoot: "C:\\secret\\workspace",
+    })).rejects.toMatchObject({ code: "WORKSPACE_NOT_ALLOWED" });
+    expect(startDebugging).not.toHaveBeenCalled();
+
+    const started = await dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+      workspaceRoot: secondRoot,
+    }) as { reused: boolean };
+
+    expect(started.reused).toBe(false);
+    expect(startDebugging).toHaveBeenCalledWith(secondRoot, configurationName);
+  });
+
+  it("does not start a compound name or a duplicated configuration name", async () => {
+    const { dispatcher, launchFiles, startDebugging } = harness({ roots: [firstRoot] });
+    launchFiles.set(firstRoot, launchDocument([
+      configuration({ name: "Compound shadow", endPoint: endpoint }),
+      configuration({ name: configurationName, endPoint: endpoint }),
+      configuration({ name: configurationName, endPoint: otherEndpoint }),
+    ], [
+      { name: "Compound shadow", configurations: [configurationName] },
+    ]));
+
+    await expect(dispatcher.call("unity_debug_start_configuration", {
+      name: "Compound shadow",
+    })).rejects.toMatchObject({ code: "AMBIGUOUS_TARGET" });
+    await expect(dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    })).rejects.toMatchObject({ code: "AMBIGUOUS_TARGET" });
+    expect(startDebugging).not.toHaveBeenCalled();
+  });
+
+  it("reports a failed or cancelled configuration start without selecting a session", async () => {
+    const { dispatcher, launchFiles, startDebugging } = harness({ roots: [firstRoot] });
+    launchFiles.set(firstRoot, endpointLaunch());
+    startDebugging.mockResolvedValue(false);
+
+    await expect(dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-1")).rejects.toMatchObject({ code: "ATTACH_FAILED" });
+    await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toMatchObject({
+      session: null,
+    });
+
+    const controller = new AbortController();
+    let releaseStart: ((value: boolean) => void) | undefined;
+    startDebugging.mockImplementation(() => new Promise<boolean>((resolve) => {
+      releaseStart = resolve;
+    }));
+    const pending = dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-1", controller.signal);
+    await vi.waitFor(() => expect(releaseStart).toEqual(expect.any(Function)));
+    controller.abort();
+    releaseStart!(true);
+
+    await expect(pending).rejects.toMatchObject({ code: "CANCELLED" });
+    await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toMatchObject({
+      session: null,
+    });
+  });
+
+  it("serializes configuration startup behind an in-flight target attach", async () => {
+    let finishAttach: ((value: { sessionId: string; targetId: string }) => void) | undefined;
+    const { dispatcher, launchFiles, sessions, startAttach, startDebugging, track } = harness({
+      roots: [firstRoot],
+    });
+    launchFiles.set(firstRoot, endpointLaunch());
+    startAttach.mockImplementation(() => new Promise((resolve) => {
+      finishAttach = resolve;
+    }));
+    startDebugging.mockImplementation(async () => {
+      track(debugSession({
+        id: "after-attach",
+        name: configurationName,
+        configuration: configuration({ endPoint: endpoint }),
+      }));
+      return true;
+    });
+    await dispatcher.call("unity_debug_list_targets", {}, "client-1");
+    const attaching = dispatcher.call("unity_debug_attach", {
+      targetId: firstTarget.targetId,
+    }, "client-1");
+    const starting = dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-2");
+    await vi.waitFor(() => expect(startAttach).toHaveBeenCalledOnce());
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(startDebugging).not.toHaveBeenCalled();
+    const attached = debugSession({ id: "attached-session" });
+    sessions.register(attached, true);
+    finishAttach?.({ sessionId: attached.id, targetId: firstTarget.targetId });
+
+    await expect(attaching).resolves.toMatchObject({ reused: false });
+    await expect(starting).resolves.toMatchObject({ reused: false });
+    expect(startDebugging).toHaveBeenCalledOnce();
+  });
+
+  it("keeps discovered target attach independent of launch configuration startup", async () => {
+    const { dispatcher, startAttach, startDebugging } = harness({ roots: [firstRoot] });
+    await dispatcher.call("unity_debug_list_targets", {}, "client-1");
+
+    await expect(dispatcher.call("unity_debug_attach", {
+      targetId: firstTarget.targetId,
+    }, "client-1")).resolves.toMatchObject({
+      reused: false,
+      session: { tracked: true },
+    });
+
+    expect(startAttach).toHaveBeenCalledWith(firstTarget.targetId);
+    expect(startDebugging).not.toHaveBeenCalled();
+  });
+});

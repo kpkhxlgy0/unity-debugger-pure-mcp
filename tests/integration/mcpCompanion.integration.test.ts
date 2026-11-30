@@ -256,6 +256,7 @@ describe("packaged MCP companion simulated session", () => {
       isWorkspaceTrusted: () => true,
       workspaceRoots: () => [workspaceRoot],
       stopDebugging: stoppedByVsCode,
+      startDebugging: async () => false,
       activeDebugSession: () => undefined,
       onDidStartDebugSession(listener: (session: vscode.DebugSession) => void) {
         listeners.start = listener;

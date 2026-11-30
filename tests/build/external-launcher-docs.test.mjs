@@ -35,7 +35,7 @@ test("README distinguishes direct and external launch paths and prerequisites", 
   assert.match(readme, /VS Code 1\.101/i);
   assert.match(readme, /Unity Debugger Pure[^\n]+0\.2\.0/i);
   assert.match(readme, /trusted workspace/i);
-  assert.match(readme, /19 tools/i);
+  assert.match(readme, /23 tools/i);
   assert.match(readme, /BRIDGE_UNAVAILABLE/);
   assert.match(readme, /one Agent[\s\S]{0,80}control mutations/i);
   assert.match(readme, /global-storage installer[\s\S]{0,80}superseded/i);

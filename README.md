@@ -34,9 +34,9 @@ to the same companion Host and share its session state, reference generations,
 breakpoint ownership, and serialized command queue. Prefer only one Agent to
 issue control mutations at a time so human intent remains clear.
 
-The companion provides 19 tools in these groups:
+The companion provides 23 tools in these groups:
 
-- target and session lifecycle: list, attach, status, and disconnect;
+- target and session lifecycle: list targets, attach, list sessions, select a session, list launch configurations, start a launch configuration, status, and disconnect;
 - source breakpoints and exception policy;
 - snapshots, threads, stack frames, scopes, and variables;
 - safe evaluation and separately authorized explicit evaluation; and
@@ -45,6 +45,27 @@ The companion provides 19 tools in these groups:
 Safe evaluation uses the debugger's non-executing inspection context. Explicit
 evaluation can execute target code and is accepted only when
 `allowSideEffects` is the literal value `true`.
+
+`unity_debug_list_targets` and `unity_debug_attach` continue to use Unity
+Debugger Pure target discovery. A session started from the editor is also
+available to the same trusted workspace:
+
+- With no explicit selection, status and the other session tools use the only
+  tracked session. Zero sessions stay detached, and multiple sessions are never
+  chosen automatically. Releasing a selection with `unity_debug_disconnect`
+  keeps that session from being selected again while it remains the only
+  tracked session.
+- `unity_debug_list_sessions` and `unity_debug_select_session` inspect or
+  select an existing session without starting, stopping, or changing its
+  execution. References are the companion's opaque session refs.
+- `unity_debug_list_configurations` reads `.vscode/launch.json` entries whose
+  type is `unity-debugger-pure`. Compound configurations and other debug types
+  are omitted.
+- `unity_debug_start_configuration` asks VS Code to run one of those entries by
+  name, including its `preLaunchTask` and any other configured launch action.
+  The original configuration object is not rebuilt. An existing session is
+  reused only when its workspace, name, request, and explicit `endPoint` all
+  match that entry.
 
 The companion sends no telemetry and opens no TCP listener. Its bundled MCP
 executable connects to the matching VS Code extension host through a

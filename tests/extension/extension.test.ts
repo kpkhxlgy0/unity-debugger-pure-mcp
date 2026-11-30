@@ -153,6 +153,7 @@ function harness(options: {
     isWorkspaceTrusted: () => true,
     workspaceRoots: () => [WORKSPACE_ROOT],
     stopDebugging: vi.fn(async () => undefined),
+    startDebugging: vi.fn(async () => false),
     activeDebugSession: () => options.activeSession as unknown as vscode.DebugSession,
     onDidStartDebugSession(listener) {
       log.push("register:start");

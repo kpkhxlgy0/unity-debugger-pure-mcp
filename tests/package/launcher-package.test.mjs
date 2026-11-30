@@ -29,7 +29,7 @@ test("launcher builds exactly one audited Windows wheel and one sdist", {
   assert.equal(fs.statSync(sdist).isFile(), true);
 });
 
-test("local wheel launched through uvx reaches the real Host and all 19 tools", {
+test("local wheel launched through uvx reaches the real Host and all published tools", {
   timeout: 90_000,
 }, () => {
   if (!fs.existsSync(wheel)) {

@@ -202,6 +202,86 @@ export function notAttachedError(): StructuredToolError {
   });
 }
 
+export function sessionWorkspaceNotAllowedError(): StructuredToolError {
+  return Object.freeze({
+    code: "WORKSPACE_NOT_ALLOWED",
+    message: "The selected debugger session is outside the current workspace.",
+    retryable: false,
+    currentState: "workspace_not_allowed",
+    action: "List debugger sessions again from the current trusted workspace.",
+  });
+}
+
+export function configurationWorkspaceNotAllowedError(): StructuredToolError {
+  return Object.freeze({
+    code: "WORKSPACE_NOT_ALLOWED",
+    message: "The requested debugger configuration is outside the current workspace.",
+    retryable: false,
+    currentState: "workspace_not_allowed",
+    action: "List debugger configurations again from the current trusted workspace.",
+  });
+}
+
+export function ambiguousSessionError(): StructuredToolError {
+  return Object.freeze({
+    code: "AMBIGUOUS_TARGET",
+    message: "More than one Unity debugger session is available.",
+    retryable: false,
+    currentState: "multiple_sessions",
+    action: "List debugger sessions and retry with the opaque session reference for the intended session.",
+  });
+}
+
+export function ambiguousConfigurationError(): StructuredToolError {
+  return Object.freeze({
+    code: "AMBIGUOUS_TARGET",
+    message: "The debugger configuration name is ambiguous.",
+    retryable: false,
+    currentState: "unchanged",
+    action: "Choose a name that is unique in one workspace and is not also a compound configuration.",
+  });
+}
+
+export function configurationNotFoundError(): StructuredToolError {
+  return Object.freeze({
+    code: "NO_TARGET",
+    message: "No matching Unity debugger launch configuration is available.",
+    retryable: true,
+    currentState: "target_unavailable",
+    action: "List debugger configurations again and retry with a returned name.",
+  });
+}
+
+export function configurationStartFailedError(): StructuredToolError {
+  return Object.freeze({
+    code: "ATTACH_FAILED",
+    message: "The debug configuration did not start a tracked session.",
+    retryable: true,
+    currentState: "not_attached",
+    action: "Check the Debug Console and launch configuration, then retry.",
+  });
+}
+
+export function sessionTrackingTimeoutError(): StructuredToolError {
+  return Object.freeze({
+    code: "TIMEOUT",
+    message: "The debug configuration started, but no tracked session was registered before the timeout.",
+    retryable: true,
+    currentState: "unknown",
+    action: "Check the Debug Console and debugger status, then retry or select the session explicitly.",
+  });
+}
+
+export function launchConfigurationError(): StructuredToolError {
+  return Object.freeze({
+    code: "DAP_FAILURE",
+    message: "The workspace launch configuration could not be read.",
+    retryable: false,
+    currentState: "unchanged",
+    action: "Check .vscode/launch.json in the current trusted workspace and retry.",
+  });
+}
+
 export function sanitizedToolError(error: unknown): StructuredToolError {
   try {
     const parsed = STRUCTURED_TOOL_ERROR_SCHEMA.safeParse(error);

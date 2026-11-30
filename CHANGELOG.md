@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Added session listing and explicit session selection so an editor-started
+  Unity Debugger Pure session can be used without target discovery.
+- Select the only tracked session in the trusted workspace when a client has
+  not chosen one, without overriding an explicit selection or guessing among
+  several sessions.
+- Added launch configuration listing and startup through VS Code, including
+  configurations that attach to an explicit endpoint.
+
 ## 0.1.2
 
 - Accept Windows short-path and junction aliases when configuring Codex or

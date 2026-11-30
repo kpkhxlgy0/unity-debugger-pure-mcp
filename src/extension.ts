@@ -62,6 +62,10 @@ export interface ExtensionCompositionBoundary {
   isWorkspaceTrusted(): boolean;
   workspaceRoots(): readonly string[];
   stopDebugging(session: vscode.DebugSession): PromiseLike<void>;
+  startDebugging(
+    workspaceRoot: string,
+    configurationName: string,
+  ): PromiseLike<boolean>;
   activeDebugSession(): vscode.DebugSession | undefined;
   onDidStartDebugSession(
     listener: (session: vscode.DebugSession) => void,
@@ -206,6 +210,8 @@ export async function activateWithDependencies(
     },
     debug: {
       stopDebugging: (session) => boundary.stopDebugging(session),
+      startDebugging: (workspaceRoot, configurationName) =>
+        boundary.startDebugging(workspaceRoot, configurationName),
     },
     stateForSession,
     references,
@@ -512,6 +518,17 @@ function productionBoundary(
       (vscode.workspace.workspaceFolders ?? []).map((folder) => folder.uri.fsPath),
     ),
     stopDebugging: (session) => vscode.debug.stopDebugging(session),
+    async startDebugging(workspaceRoot, configurationName) {
+      const folder = (vscode.workspace.workspaceFolders ?? []).find((candidate) =>
+        workspacePathKey(candidate.uri.fsPath) === workspacePathKey(workspaceRoot),
+      );
+      if (folder === undefined) {
+        return false;
+      }
+      // Pass the configuration name so VS Code and the debugger configuration
+      // provider interpret the original launch.json entry unchanged.
+      return vscode.debug.startDebugging(folder, configurationName);
+    },
     activeDebugSession: () => vscode.debug.activeDebugSession,
     onDidStartDebugSession: (listener) => vscode.debug.onDidStartDebugSession(listener),
     onDidTerminateDebugSession: (listener) =>
@@ -558,6 +575,11 @@ function readVersion(context: vscode.ExtensionContext): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function workspacePathKey(value: string): string {
+  const resolved = path.resolve(value);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
 function isUnitySession(session: vscode.DebugSession): boolean {
