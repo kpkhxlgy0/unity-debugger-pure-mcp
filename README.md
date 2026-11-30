@@ -42,9 +42,12 @@ The companion provides 23 tools in these groups:
 - safe evaluation and separately authorized explicit evaluation; and
 - pause, continue, step in/over/out, and normalized event waiting.
 
-Safe evaluation uses the debugger's non-executing inspection context. Explicit
-evaluation can execute target code and is accepted only when
-`allowSideEffects` is the literal value `true`.
+`unity_debug_evaluate_safe` evaluates an expression in the debugger's hover
+context. Because the current Unity Debugger Pure adapter still performs
+implicit evaluation and can invoke property getters, `ToString()`, or methods
+in the target, side effects are not ruled out. `unity_debug_evaluate_explicit`
+can execute target code and is accepted only when `allowSideEffects` is the
+literal value `true`.
 
 `unity_debug_list_targets` and `unity_debug_attach` continue to use Unity
 Debugger Pure target discovery. A session started from the editor is also

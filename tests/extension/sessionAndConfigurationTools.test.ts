@@ -1537,7 +1537,7 @@ describe("launch configuration tools", () => {
       );
       const currentSession = debugSession({
         id: `reconnect-session-${cycle}`,
-        name: "Attach to RimWorld",
+        name: "Attach to Unity Player",
         customRequest: pauseMock,
       });
       const selection = track(currentSession);
@@ -1581,7 +1581,7 @@ describe("launch configuration tools", () => {
       onDiagnostic: (event, details) => events.push({ event, details }),
     });
 
-    const firstSession = debugSession({ id: "race-old-session", name: "Attach to RimWorld" });
+    const firstSession = debugSession({ id: "race-old-session", name: "Attach to Unity Player" });
     const firstSel = track(firstSession);
     states.set(firstSession.id, state("running"));
     dispatcher.onSessionStateChanged(firstSel.sessionRef);
@@ -1599,7 +1599,7 @@ describe("launch configuration tools", () => {
     );
     const secondSession = debugSession({
       id: "race-new-session",
-      name: "Attach to RimWorld",
+      name: "Attach to Unity Player",
       customRequest: nextPause,
     });
     const secondSel = track(secondSession);
@@ -1631,7 +1631,7 @@ describe("launch configuration tools", () => {
       onDiagnostic: (event, details) => events.push({ event, details }),
     });
 
-    const firstSession = debugSession({ id: "explicit-disconnect-a", name: "Attach to RimWorld" });
+    const firstSession = debugSession({ id: "explicit-disconnect-a", name: "Attach to Unity Player" });
     const firstSel = track(firstSession);
     states.set(firstSession.id, state("running"));
     dispatcher.onSessionStateChanged(firstSel.sessionRef);
@@ -1665,7 +1665,7 @@ describe("launch configuration tools", () => {
     sessions.remove(firstSession);
     dispatcher.onSessionStateChanged(firstSel.sessionRef);
 
-    const secondSession = debugSession({ id: "explicit-disconnect-b", name: "Attach to RimWorld" });
+    const secondSession = debugSession({ id: "explicit-disconnect-b", name: "Attach to Unity Player" });
     const secondSel = track(secondSession);
     states.set(secondSession.id, state("running"));
     dispatcher.onSessionStateChanged(secondSel.sessionRef);
