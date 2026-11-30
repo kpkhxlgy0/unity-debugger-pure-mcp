@@ -169,4 +169,125 @@ describe("SessionCommandQueue", () => {
     await expect(queue.read("session-1", async () => "fresh")).resolves.toBe("fresh");
     expect(queue.activeSessionCount).toBe(0);
   });
+
+  it("evicts queued requests whose wait timeout expires so they never execute", async () => {
+    const diagnostics: Array<{ event: string; details?: Record<string, unknown> }> = [];
+    const queue = new SessionCommandQueue((event, details) => {
+      diagnostics.push({ event, details });
+    });
+    const release = deferred<void>();
+    let timedOutExecuted = false;
+    let laterExecuted = false;
+
+    const blocker = queue.write("session-1", async () => {
+      await release.promise;
+    });
+    const expiring = queue.read(
+      "session-1",
+      async () => {
+        timedOutExecuted = true;
+        return "should-not-run";
+      },
+      {
+        timeoutMs: 25,
+        onTimeout: () => ({ code: "TIMEOUT", currentState: "queue_timeout" }),
+      },
+    );
+    const survivor = queue.read("session-1", async () => {
+      laterExecuted = true;
+      return "ok";
+    });
+
+    await expect(expiring).rejects.toEqual({
+      code: "TIMEOUT",
+      currentState: "queue_timeout",
+    });
+
+    release.resolve();
+    await blocker;
+    await expect(survivor).resolves.toBe("ok");
+
+    expect(timedOutExecuted).toBe(false);
+    expect(laterExecuted).toBe(true);
+    expect(queue.activeSessionCount).toBe(0);
+    expect(diagnostics.some((entry) =>
+      entry.event === "queue.wait_timed_out" && entry.details?.mode === "read"
+    )).toBe(true);
+  });
+
+  it("evicts a cancelled queued writer and immediately drains waiting readers behind it", async () => {
+    const diagnostics: Array<{ event: string; details?: Record<string, unknown> }> = [];
+    const queue = new SessionCommandQueue((event, details) => {
+      diagnostics.push({ event, details });
+    });
+    const readRelease = deferred<void>();
+    const order: string[] = [];
+    const controller = new AbortController();
+
+    const activeRead = queue.read("session-1", async () => {
+      order.push("active-read-start");
+      await readRelease.promise;
+      order.push("active-read-end");
+    });
+    const queuedWriter = queue.write(
+      "session-1",
+      async () => {
+        order.push("writer-should-not-run");
+      },
+      {
+        signal: controller.signal,
+        onCancel: () => ({ code: "CANCELLED" }),
+      },
+    );
+    const queuedRead = queue.read("session-1", async () => {
+      order.push("queued-read-ran");
+    });
+
+    await Promise.resolve();
+    expect(order).toEqual(["active-read-start"]);
+
+    // Cancelling the queued writer removes the barrier so the waiting reader runs concurrently.
+    controller.abort();
+    await expect(queuedWriter).rejects.toEqual({ code: "CANCELLED" });
+    await queuedRead;
+    expect(order).toEqual(["active-read-start", "queued-read-ran"]);
+
+    readRelease.resolve();
+    await activeRead;
+    expect(order).toEqual(["active-read-start", "queued-read-ran", "active-read-end"]);
+    expect(queue.activeSessionCount).toBe(0);
+    expect(diagnostics.some((entry) =>
+      entry.event === "queue.wait_cancelled" && entry.details?.mode === "write"
+    )).toBe(true);
+  });
+
+  it("rejects immediately when pre-aborted or non-positive timeoutMs is supplied", async () => {
+    const queue = new SessionCommandQueue();
+    let executed = false;
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(
+      queue.read(
+        "session-1",
+        () => {
+          executed = true;
+        },
+        { signal: controller.signal, onCancel: () => ({ code: "CANCELLED" }) },
+      ),
+    ).rejects.toEqual({ code: "CANCELLED" });
+
+    await expect(
+      queue.write(
+        "session-1",
+        () => {
+          executed = true;
+        },
+        { timeoutMs: 0, onTimeout: () => ({ code: "TIMEOUT" }) },
+      ),
+    ).rejects.toEqual({ code: "TIMEOUT" });
+
+    expect(executed).toBe(false);
+    expect(queue.activeSessionCount).toBe(0);
+  });
 });

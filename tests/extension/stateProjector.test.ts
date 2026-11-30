@@ -377,4 +377,328 @@ describe("StateProjector", () => {
     );
     expect(Object.isFrozen(stopped)).toBe(true);
   });
+
+  it.each([
+    ["continue", { allThreadsContinued: true }],
+    ["continue", {}],
+    ["continue", null],
+    ["continue", undefined],
+    ["next", undefined],
+    ["stepIn", null],
+    ["stepOut", {}],
+  ] as const)(
+    "tracks %s completion from a matching successful response without assuming resume on request alone",
+    (command, body) => {
+      const projector = new StateProjector();
+      projector.acceptAdapterMessage({
+        type: "event",
+        event: "stopped",
+        body: { reason: "breakpoint", threadId: 7 },
+      });
+
+      projector.observeClientMessage({
+        seq: 12,
+        type: "request",
+        command,
+        arguments: { threadId: 7 },
+      });
+      expect(projector.snapshot()).toEqual({
+        phase: "stopped",
+        stopGeneration: 1,
+        eventSequence: 1,
+        reason: "breakpoint",
+        threadId: 7,
+      });
+
+      const projected = projector.acceptAdapterMessage({
+        type: "response",
+        request_seq: 12,
+        command,
+        success: true,
+        ...(body === undefined ? {} : { body }),
+      });
+
+      expect(projected).toEqual({
+        sequence: 2,
+        kind: "continued",
+        state: {
+          phase: "running",
+          stopGeneration: 2,
+          eventSequence: 2,
+        },
+      });
+      expect(projector.snapshot()).toEqual({
+        phase: "running",
+        stopGeneration: 2,
+        eventSequence: 2,
+      });
+    },
+  );
+
+  it("prevents duplicate transitions and stopGeneration increments when both response and continued event arrive", () => {
+    const responseFirst = new StateProjector();
+    responseFirst.acceptAdapterMessage({
+      type: "event",
+      event: "stopped",
+      body: { reason: "pause", threadId: 7 },
+    });
+    responseFirst.observeClientMessage({
+      seq: 20,
+      type: "request",
+      command: "continue",
+      arguments: { threadId: 7 },
+    });
+    expect(responseFirst.acceptAdapterMessage({
+      type: "response",
+      request_seq: 20,
+      command: "continue",
+      success: true,
+      body: { allThreadsContinued: true },
+    })).toMatchObject({ sequence: 2, kind: "continued" });
+    expect(responseFirst.acceptAdapterMessage({
+      type: "event",
+      event: "continued",
+      body: { threadId: 7, allThreadsContinued: true },
+    })).toBeUndefined();
+    expect(responseFirst.snapshot()).toEqual({
+      phase: "running",
+      stopGeneration: 2,
+      eventSequence: 2,
+    });
+
+    const eventFirst = new StateProjector();
+    eventFirst.acceptAdapterMessage({
+      type: "event",
+      event: "stopped",
+      body: { reason: "pause", threadId: 7 },
+    });
+    eventFirst.observeClientMessage({
+      seq: 21,
+      type: "request",
+      command: "continue",
+      arguments: { threadId: 7 },
+    });
+    expect(eventFirst.acceptAdapterMessage({
+      type: "event",
+      event: "continued",
+      body: { threadId: 7, allThreadsContinued: true },
+    })).toMatchObject({ sequence: 2, kind: "continued" });
+    expect(eventFirst.acceptAdapterMessage({
+      type: "response",
+      request_seq: 21,
+      command: "continue",
+      success: true,
+      body: { allThreadsContinued: true },
+    })).toBeUndefined();
+    expect(eventFirst.snapshot()).toEqual({
+      phase: "running",
+      stopGeneration: 2,
+      eventSequence: 2,
+    });
+  });
+
+  it("never lets a late step or continue response overwrite a newer stopped state", () => {
+    const fastStep = new StateProjector();
+    fastStep.acceptAdapterMessage({
+      type: "event",
+      event: "stopped",
+      body: { reason: "breakpoint", threadId: 7 },
+    });
+    fastStep.observeClientMessage({
+      seq: 30,
+      type: "request",
+      command: "next",
+      arguments: { threadId: 7 },
+    });
+    fastStep.acceptAdapterMessage({
+      type: "event",
+      event: "stopped",
+      body: { reason: "step", threadId: 7 },
+    });
+    expect(fastStep.acceptAdapterMessage({
+      type: "response",
+      request_seq: 30,
+      command: "next",
+      success: true,
+    })).toBeUndefined();
+    expect(fastStep.snapshot()).toEqual({
+      phase: "stopped",
+      stopGeneration: 2,
+      eventSequence: 2,
+      reason: "step",
+      threadId: 7,
+    });
+
+    const fastBreakpoint = new StateProjector();
+    fastBreakpoint.acceptAdapterMessage({
+      type: "event",
+      event: "stopped",
+      body: { reason: "breakpoint", threadId: 7 },
+    });
+    fastBreakpoint.observeClientMessage({
+      seq: 31,
+      type: "request",
+      command: "continue",
+      arguments: { threadId: 7 },
+    });
+    fastBreakpoint.acceptAdapterMessage({ type: "event", event: "continued", body: {} });
+    fastBreakpoint.acceptAdapterMessage({
+      type: "event",
+      event: "stopped",
+      body: { reason: "breakpoint", threadId: 7 },
+    });
+    expect(fastBreakpoint.acceptAdapterMessage({
+      type: "response",
+      request_seq: 31,
+      command: "continue",
+      success: true,
+      body: { allThreadsContinued: true },
+    })).toBeUndefined();
+    expect(fastBreakpoint.snapshot()).toEqual({
+      phase: "stopped",
+      stopGeneration: 3,
+      eventSequence: 3,
+      reason: "breakpoint",
+      threadId: 7,
+    });
+  });
+
+  it("ignores failed, unobserved, running-issued, mismatched, or malformed resume responses", () => {
+    const projector = new StateProjector();
+    projector.acceptAdapterMessage({ type: "response", command: "attach", success: true });
+    projector.observeClientMessage({
+      seq: 40,
+      type: "request",
+      command: "continue",
+      arguments: { threadId: 7 },
+    });
+    projector.acceptAdapterMessage({
+      type: "event",
+      event: "stopped",
+      body: { reason: "pause", threadId: 7 },
+    });
+
+    // Request issued while running must not resume a later stop.
+    expect(projector.acceptAdapterMessage({
+      type: "response",
+      request_seq: 40,
+      command: "continue",
+      success: true,
+    })).toBeUndefined();
+
+    // Failed control response must leave state stopped.
+    projector.observeClientMessage({
+      seq: 41,
+      type: "request",
+      command: "continue",
+      arguments: { threadId: 7 },
+    });
+    expect(projector.acceptAdapterMessage({
+      type: "response",
+      request_seq: 41,
+      command: "continue",
+      success: false,
+      message: "adapter error",
+    })).toBeUndefined();
+
+    // Unobserved request_seq must be ignored.
+    expect(projector.acceptAdapterMessage({
+      type: "response",
+      request_seq: 999,
+      command: "continue",
+      success: true,
+    })).toBeUndefined();
+
+    // Single-thread continue for another thread must not resume stopped thread 7.
+    projector.observeClientMessage({
+      seq: 42,
+      type: "request",
+      command: "continue",
+      arguments: { threadId: 99 },
+    });
+    expect(projector.acceptAdapterMessage({
+      type: "response",
+      request_seq: 42,
+      command: "continue",
+      success: true,
+      body: { allThreadsContinued: false },
+    })).toBeUndefined();
+
+    // Malformed client message must not throw.
+    const throwingClientMessage = new Proxy({}, {
+      get() {
+        throw new Error("private");
+      },
+    });
+    expect(() => projector.observeClientMessage(throwingClientMessage)).not.toThrow();
+
+    expect(projector.snapshot()).toEqual({
+      phase: "stopped",
+      stopGeneration: 1,
+      eventSequence: 1,
+      reason: "pause",
+      threadId: 7,
+    });
+  });
+
+  it("invalidates only state.threadId when the stopped thread exits without advancing generation or phase", () => {
+    const projector = new StateProjector();
+    projector.acceptAdapterMessage({
+      type: "event",
+      event: "stopped",
+      body: { reason: "pause", threadId: 7 },
+    });
+
+    // Starting any thread or exiting a different thread leaves stopped threadId intact.
+    expect(projector.acceptAdapterMessage({
+      type: "event",
+      event: "thread",
+      body: { reason: "started", threadId: 7 },
+    })).toBeUndefined();
+    expect(projector.acceptAdapterMessage({
+      type: "event",
+      event: "thread",
+      body: { reason: "exited", threadId: 99 },
+    })).toBeUndefined();
+    expect(projector.snapshot()).toEqual({
+      phase: "stopped",
+      stopGeneration: 1,
+      eventSequence: 1,
+      reason: "pause",
+      threadId: 7,
+    });
+
+    // Exiting the stopped thread clears threadId without treating it as a phase transition.
+    expect(projector.acceptAdapterMessage({
+      type: "event",
+      event: "thread",
+      body: { reason: "exited", threadId: 7 },
+    })).toBeUndefined();
+    const afterExit = projector.snapshot();
+    expect(afterExit).toEqual({
+      phase: "stopped",
+      stopGeneration: 1,
+      eventSequence: 1,
+      reason: "pause",
+    });
+    expect("threadId" in afterExit).toBe(false);
+
+    // Repeating exited or receiving exited while running/terminated is a no-op.
+    expect(projector.acceptAdapterMessage({
+      type: "event",
+      event: "thread",
+      body: { reason: "exited", threadId: 7 },
+    })).toBeUndefined();
+    projector.acceptAdapterMessage({ type: "event", event: "continued", body: {} });
+    expect(projector.acceptAdapterMessage({
+      type: "event",
+      event: "thread",
+      body: { reason: "exited", threadId: 7 },
+    })).toBeUndefined();
+    expect(projector.snapshot()).toEqual({
+      phase: "running",
+      stopGeneration: 2,
+      eventSequence: 2,
+    });
+  });
 });

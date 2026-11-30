@@ -14,6 +14,10 @@ export const BRIDGE_PROTOCOL_VERSION = 1 as const;
 export const TOOL_NAMES = [
   "unity_debug_list_targets",
   "unity_debug_attach",
+  "unity_debug_list_sessions",
+  "unity_debug_select_session",
+  "unity_debug_list_configurations",
+  "unity_debug_start_configuration",
   "unity_debug_status",
   "unity_debug_disconnect",
   "unity_debug_list_breakpoints",

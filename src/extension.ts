@@ -10,6 +10,14 @@ import {
 import { BreakpointRegistry } from "./debug/breakpointRegistry.js";
 import { SessionCommandQueue } from "./debug/commandQueue.js";
 import { DapGateway } from "./debug/dapGateway.js";
+import {
+  emitDiagnostic,
+  formatDiagnosticLine,
+  sanitizeDiagnosticText,
+  sessionConfigurationSummary,
+  summarizeErrorForDiagnostics,
+  type DiagnosticSink,
+} from "./debug/diagnostics.js";
 import { EventBuffer } from "./debug/eventBuffer.js";
 import { ReferenceStore } from "./debug/referenceStore.js";
 import { SessionRegistry } from "./debug/sessionRegistry.js";
@@ -32,6 +40,42 @@ import { ToolDispatcher } from "./tools/toolDispatcher.js";
 import { notAttachedError } from "./tools/errors.js";
 
 const DEBUG_TYPE = "unity-debugger-pure";
+const MAX_PENDING_LIFECYCLE_DIAGNOSTICS = 64;
+const MAX_PENDING_DAP_DIAGNOSTICS = 128;
+const LIFECYCLE_DAP_COMMANDS = new Set([
+  "initialize",
+  "attach",
+  "launch",
+  "configurationDone",
+]);
+const LIFECYCLE_DAP_EVENTS = new Set([
+  "initialized",
+  "terminated",
+  "exited",
+]);
+const TRACKED_DAP_COMMANDS = new Set([
+  "threads",
+  "stackTrace",
+  "setBreakpoints",
+  "setFunctionBreakpoints",
+  "setExceptionBreakpoints",
+  "pause",
+  "continue",
+  "next",
+  "stepIn",
+  "stepOut",
+  "scopes",
+  "variables",
+  "evaluate",
+]);
+const CONTROL_DIAGNOSTIC_COMMANDS = new Set([
+  "pause",
+  "continue",
+  "next",
+  "stepIn",
+  "stepOut",
+  "setExceptionBreakpoints",
+]);
 
 interface DebuggerExtensionLike {
   activate(): unknown;
@@ -57,11 +101,16 @@ export interface ExtensionCompositionBoundary {
   readonly executable: string;
   readonly version: string;
   readonly statExecutable?: (executable: string) => Promise<FileStatus>;
+  readonly diagnostics?: DiagnosticSink;
   hasRequiredCapabilities(): boolean;
   getDebuggerExtension(id: string): DebuggerExtensionLike | undefined;
   isWorkspaceTrusted(): boolean;
   workspaceRoots(): readonly string[];
   stopDebugging(session: vscode.DebugSession): PromiseLike<void>;
+  startDebugging(
+    workspaceRoot: string,
+    configurationName: string,
+  ): PromiseLike<boolean>;
   activeDebugSession(): vscode.DebugSession | undefined;
   onDidStartDebugSession(
     listener: (session: vscode.DebugSession) => void,
@@ -96,16 +145,26 @@ interface SessionRuntime {
   readonly sessionRef: string;
   readonly projector: StateProjector;
   readonly events: EventBuffer;
+  readonly createdAt: number;
+  readonly pendingLifecycleRequests: Map<number, Readonly<{ command: string; startedAt: number }>>;
+  readonly pendingDapRequests: Map<number, Readonly<{ command: string; startedAt: number }>>;
 }
 
 let activeRuntime: ExtensionRuntime | undefined;
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
-  const runtime = await activateWithDependencies(
-    context,
-    productionBoundary(context),
-  );
-  activeRuntime = runtime;
+  const channel = vscode.window.createOutputChannel("Unity Debugger Pure MCP");
+  try {
+    const runtime = await activateWithDependencies(
+      context,
+      productionBoundary(context, channel),
+    );
+    context.subscriptions.push(channel);
+    activeRuntime = runtime;
+  } catch (error) {
+    channel.dispose();
+    throw error;
+  }
 }
 
 export async function deactivate(): Promise<void> {
@@ -124,10 +183,10 @@ export async function activateWithDependencies(
   await dependency.activate();
 
   const sessions = new SessionRegistry();
-  const queue = new SessionCommandQueue();
+  const queue = new SessionCommandQueue(boundary.diagnostics);
   const references = new ReferenceStore();
   const breakpoints = new BreakpointRegistry();
-  const dap = new DapGateway();
+  const dap = new DapGateway(boundary.diagnostics);
   const runtimeBySessionId = new Map<string, SessionRuntime>();
   const runtimeBySessionRef = new Map<string, SessionRuntime>();
   const lifecycleDisposables: vscode.Disposable[] = [];
@@ -164,6 +223,8 @@ export async function activateWithDependencies(
       failure = error;
     }
     for (const runtime of runtimeBySessionRef.values()) {
+      runtime.pendingLifecycleRequests.clear();
+      runtime.pendingDapRequests.clear();
       runtime.events.invalidate(notAttachedError());
     }
     try {
@@ -206,15 +267,21 @@ export async function activateWithDependencies(
     },
     debug: {
       stopDebugging: (session) => boundary.stopDebugging(session),
+      startDebugging: (workspaceRoot, configurationName) =>
+        boundary.startDebugging(workspaceRoot, configurationName),
     },
     stateForSession,
     references,
     dap,
     eventsForSession: (sessionRef) => runtimeBySessionRef.get(sessionRef)?.events,
+    diagnostics: boundary.diagnostics,
   });
 
   const acceptAdapterMessage = (runtime: SessionRuntime, message: unknown): void => {
     try {
+      logLifecycleAdapterMessage(boundary.diagnostics, runtime, message);
+      logTrackedDapAdapterMessage(boundary.diagnostics, runtime, message);
+      logFailedControlResponse(boundary.diagnostics, runtime.sessionRef, message);
       const before = runtime.projector.snapshot();
       const projected = runtime.projector.acceptAdapterMessage(message);
       let appended = false;
@@ -225,6 +292,13 @@ export async function activateWithDependencies(
         appended = appendOrdinaryEvent(runtime.events, before, message);
       }
       const after = runtime.projector.snapshot();
+      logStoppedAndThreadEvent(
+        boundary.diagnostics,
+        runtime.sessionRef,
+        message,
+        before,
+        after,
+      );
       if (appended || stateChanged(before, after)) {
         dispatcher.onSessionStateChanged(runtime.sessionRef);
       }
@@ -245,12 +319,56 @@ export async function activateWithDependencies(
     sessions.remove(existingSession);
     const runtime = runtimeBySessionId.get(session.id);
     if (runtime !== undefined && runtime.session === existingSession) {
+      runtime.pendingLifecycleRequests.clear();
+      runtime.pendingDapRequests.clear();
       runtime.events.invalidate(notAttachedError());
       runtimeBySessionId.delete(session.id);
       runtimeBySessionRef.delete(runtime.sessionRef);
     }
     references.invalidate(existing.sessionRef);
     dispatcher.onSessionStateChanged(existing.sessionRef);
+  };
+
+  const finalizeSession = (
+    session: vscode.DebugSession,
+    sessionRef: string,
+    runtime: SessionRuntime | undefined,
+  ): void => {
+    if (runtime !== undefined && runtimeBySessionId.get(session.id) === runtime) {
+      if (runtime.projector.snapshot().phase !== "terminated") {
+        acceptAdapterMessage(runtime, {
+          type: "event",
+          event: "terminated",
+          body: {},
+        });
+      }
+    }
+    queueMicrotask(() => {
+      try {
+        const current = sessions.findBySessionId(session.id);
+        if (
+          current?.sessionRef !== sessionRef ||
+          sessions.resolveDebugSession(current) !== session ||
+          !sessions.remove(session)
+        ) {
+          return;
+        }
+        if (
+          runtime !== undefined &&
+          runtimeBySessionId.get(session.id) === runtime
+        ) {
+          runtime.pendingLifecycleRequests.clear();
+          runtime.pendingDapRequests.clear();
+          runtime.events.invalidate(notAttachedError());
+          runtimeBySessionId.delete(session.id);
+          runtimeBySessionRef.delete(runtime.sessionRef);
+        }
+        references.invalidate(sessionRef);
+        dispatcher.onSessionStateChanged(sessionRef);
+      } catch {
+        // A replacement session won the lifecycle race; keep its state.
+      }
+    });
   };
 
   const createTracker = (
@@ -272,6 +390,8 @@ export async function activateWithDependencies(
     let runtime = runtimeBySessionId.get(session.id);
     if (runtime === undefined || runtime.session !== session) {
       if (runtime !== undefined) {
+        runtime.pendingLifecycleRequests.clear();
+        runtime.pendingDapRequests.clear();
         runtime.events.invalidate(notAttachedError());
         references.invalidate(runtime.sessionRef);
         runtimeBySessionRef.delete(runtime.sessionRef);
@@ -282,17 +402,80 @@ export async function activateWithDependencies(
         sessionRef: selection.sessionRef,
         projector: new StateProjector(sequencer),
         events: new EventBuffer(sequencer),
+        createdAt: Date.now(),
+        pendingLifecycleRequests: new Map(),
+        pendingDapRequests: new Map(),
       });
       runtimeBySessionId.set(session.id, runtime);
       runtimeBySessionRef.set(selection.sessionRef, runtime);
+      emitDiagnostic(boundary.diagnostics, "session.tracker_registered", {
+        sessionRef: selection.sessionRef,
+        tracked: selection.tracked,
+        ...sessionConfigurationSummary(session),
+      });
       dispatcher.onSessionStateChanged(selection.sessionRef);
+    } else {
+      emitDiagnostic(boundary.diagnostics, "session.tracker_registered", {
+        sessionRef: selection.sessionRef,
+        tracked: selection.tracked,
+        ...sessionConfigurationSummary(session),
+      });
     }
     const captured = runtime;
     return Object.freeze({
+      onWillStartSession() {
+        if (runtimeBySessionId.get(session.id) === captured) {
+          emitDiagnostic(boundary.diagnostics, "tracker.will_start", {
+            sessionRef: captured.sessionRef,
+            elapsedMs: Math.max(0, Date.now() - captured.createdAt),
+          });
+        }
+      },
+      onWillReceiveMessage(message: unknown) {
+        if (runtimeBySessionId.get(session.id) === captured) {
+          logLifecycleClientMessage(boundary.diagnostics, captured, message);
+          logTrackedDapClientMessage(boundary.diagnostics, captured, message);
+          captured.projector.observeClientMessage(message);
+        }
+      },
       onDidSendMessage(message: unknown) {
         if (runtimeBySessionId.get(session.id) === captured) {
           acceptAdapterMessage(captured, message);
         }
+      },
+      onWillStopSession() {
+        if (runtimeBySessionId.get(session.id) === captured) {
+          emitDiagnostic(boundary.diagnostics, "tracker.will_stop", {
+            sessionRef: captured.sessionRef,
+            phase: captured.projector.snapshot().phase,
+            elapsedMs: Math.max(0, Date.now() - captured.createdAt),
+          });
+        }
+      },
+      onError(error: Error) {
+        if (runtimeBySessionId.get(session.id) === captured) {
+          emitDiagnostic(boundary.diagnostics, "tracker.error", {
+            sessionRef: captured.sessionRef,
+            phase: captured.projector.snapshot().phase,
+            elapsedMs: Math.max(0, Date.now() - captured.createdAt),
+            ...summarizeErrorForDiagnostics(error),
+          });
+        }
+      },
+      onExit(code: number | undefined, signal: string | undefined) {
+        if (runtimeBySessionId.get(session.id) !== captured) {
+          return;
+        }
+        emitDiagnostic(boundary.diagnostics, "tracker.exit", {
+          sessionRef: captured.sessionRef,
+          phase: captured.projector.snapshot().phase,
+          elapsedMs: Math.max(0, Date.now() - captured.createdAt),
+          ...(typeof code === "number" && Number.isFinite(code) ? { code } : {}),
+          ...(typeof signal === "string" && signal.length > 0
+            ? { signal: sanitizeDiagnosticText(signal) }
+            : {}),
+        });
+        finalizeSession(captured.session, captured.sessionRef, captured);
       },
     });
   };
@@ -304,45 +487,25 @@ export async function activateWithDependencies(
       }
       const runtime = runtimeBySessionId.get(session.id);
       if (runtime !== undefined && runtime.session !== session) {
+        emitDiagnostic(boundary.diagnostics, "session.terminate_ignored", {
+          sessionRef: runtime.sessionRef,
+          reason: "session_instance_mismatch",
+        });
         return;
       }
       const selection = sessions.findBySessionId(session.id);
       if (selection === undefined) {
         return;
       }
-      if (runtime !== undefined) {
-        if (runtime.projector.snapshot().phase !== "terminated") {
-          acceptAdapterMessage(runtime, {
-            type: "event",
-            event: "terminated",
-            body: {},
-          });
-        }
-      }
-      queueMicrotask(() => {
-        try {
-          const current = sessions.findBySessionId(session.id);
-          if (
-            current?.sessionRef !== selection.sessionRef ||
-            sessions.resolveDebugSession(current) !== session ||
-            !sessions.remove(session)
-          ) {
-            return;
-          }
-          if (
-            runtime !== undefined &&
-            runtimeBySessionId.get(session.id) === runtime
-          ) {
-            runtime.events.invalidate(notAttachedError());
-            runtimeBySessionId.delete(session.id);
-            runtimeBySessionRef.delete(runtime.sessionRef);
-          }
-          references.invalidate(selection.sessionRef);
-          dispatcher.onSessionStateChanged(selection.sessionRef);
-        } catch {
-          // A replacement session won the lifecycle race; keep its state.
-        }
+      emitDiagnostic(boundary.diagnostics, "session.terminated", {
+        sessionRef: selection.sessionRef,
+        source: "debug_session_event",
+        phase: runtime?.projector.snapshot().phase ?? "starting",
+        ...(runtime === undefined
+          ? {}
+          : { elapsedMs: Math.max(0, Date.now() - runtime.createdAt) }),
       });
+      finalizeSession(session, selection.sessionRef, runtime);
     } catch {
       // VS Code lifecycle notifications must never escape into the host.
     }
@@ -356,7 +519,15 @@ export async function activateWithDependencies(
             return;
           }
           removeReplacedSession(session);
-          sessions.register(session, false);
+          const selection = sessions.register(session, false);
+          if (selection !== undefined) {
+            emitDiagnostic(boundary.diagnostics, "session.started", {
+              sessionRef: selection.sessionRef,
+              tracked: selection.tracked,
+              ...sessionConfigurationSummary(session),
+            });
+            dispatcher.onSessionStateChanged(selection.sessionRef);
+          }
         } catch {
           // Ignore malformed external session objects.
         }
@@ -496,6 +667,7 @@ function validateHost(boundary: ExtensionCompositionBoundary): void {
 
 function productionBoundary(
   context: vscode.ExtensionContext,
+  diagnosticsChannel: vscode.OutputChannel,
 ): ExtensionCompositionBoundary {
   const version = readVersion(context);
   return {
@@ -503,6 +675,9 @@ function productionBoundary(
     arch: process.arch,
     executable: context.asAbsolutePath(path.join("dist", "mcp-bridge.exe")),
     version,
+    diagnostics: (event, details) => {
+      diagnosticsChannel.appendLine(formatDiagnosticLine(event, details));
+    },
     hasRequiredCapabilities: () =>
       typeof vscode.workspace.isTrusted === "boolean" &&
       typeof vscode.lm.registerMcpServerDefinitionProvider === "function",
@@ -512,6 +687,17 @@ function productionBoundary(
       (vscode.workspace.workspaceFolders ?? []).map((folder) => folder.uri.fsPath),
     ),
     stopDebugging: (session) => vscode.debug.stopDebugging(session),
+    async startDebugging(workspaceRoot, configurationName) {
+      const folder = (vscode.workspace.workspaceFolders ?? []).find((candidate) =>
+        workspacePathKey(candidate.uri.fsPath) === workspacePathKey(workspaceRoot),
+      );
+      if (folder === undefined) {
+        return false;
+      }
+      // Pass the configuration name so VS Code and the debugger configuration
+      // provider interpret the original launch.json entry unchanged.
+      return vscode.debug.startDebugging(folder, configurationName);
+    },
     activeDebugSession: () => vscode.debug.activeDebugSession,
     onDidStartDebugSession: (listener) => vscode.debug.onDidStartDebugSession(listener),
     onDidTerminateDebugSession: (listener) =>
@@ -556,8 +742,268 @@ function readVersion(context: vscode.ExtensionContext): string {
   return value;
 }
 
+function logLifecycleClientMessage(
+  diagnostics: DiagnosticSink | undefined,
+  runtime: SessionRuntime,
+  message: unknown,
+): void {
+  if (
+    diagnostics === undefined ||
+    !isRecord(message) ||
+    message.type !== "request" ||
+    typeof message.command !== "string" ||
+    !LIFECYCLE_DAP_COMMANDS.has(message.command)
+  ) {
+    return;
+  }
+  const now = Date.now();
+  const seq = message.seq;
+  if (Number.isSafeInteger(seq)) {
+    const requestSeq = seq as number;
+    runtime.pendingLifecycleRequests.delete(requestSeq);
+    if (runtime.pendingLifecycleRequests.size >= MAX_PENDING_LIFECYCLE_DIAGNOSTICS) {
+      const oldest = runtime.pendingLifecycleRequests.keys().next().value;
+      if (oldest !== undefined) {
+        runtime.pendingLifecycleRequests.delete(oldest);
+      }
+    }
+    runtime.pendingLifecycleRequests.set(
+      requestSeq,
+      Object.freeze({ command: message.command, startedAt: now }),
+    );
+  }
+  emitDiagnostic(diagnostics, "dap.lifecycle_request", {
+    sessionRef: runtime.sessionRef,
+    command: message.command,
+    elapsedMs: Math.max(0, now - runtime.createdAt),
+  });
+}
+
+function logLifecycleAdapterMessage(
+  diagnostics: DiagnosticSink | undefined,
+  runtime: SessionRuntime,
+  message: unknown,
+): void {
+  if (diagnostics === undefined || !isRecord(message)) {
+    return;
+  }
+  const now = Date.now();
+  if (
+    message.type === "response" &&
+    typeof message.command === "string" &&
+    LIFECYCLE_DAP_COMMANDS.has(message.command)
+  ) {
+    const requestSeq = message.request_seq;
+    let requestElapsedMs: number | undefined;
+    if (Number.isSafeInteger(requestSeq)) {
+      const pending = runtime.pendingLifecycleRequests.get(requestSeq as number);
+      runtime.pendingLifecycleRequests.delete(requestSeq as number);
+      if (pending !== undefined && pending.command === message.command) {
+        requestElapsedMs = Math.max(0, now - pending.startedAt);
+      }
+    }
+    const success = message.success === true;
+    const detail = !success && typeof message.message === "string" && message.message.length > 0
+      ? sanitizeDiagnosticText(message.message)
+      : undefined;
+    emitDiagnostic(diagnostics, "dap.lifecycle_response", {
+      sessionRef: runtime.sessionRef,
+      command: message.command,
+      success,
+      elapsedMs: Math.max(0, now - runtime.createdAt),
+      ...(requestElapsedMs === undefined ? {} : { requestElapsedMs }),
+      ...(detail === undefined ? {} : { detail }),
+    });
+    return;
+  }
+  if (
+    message.type === "event" &&
+    typeof message.event === "string" &&
+    LIFECYCLE_DAP_EVENTS.has(message.event)
+  ) {
+    const body = isRecord(message.body) ? message.body : undefined;
+    const exitCode = message.event === "exited" &&
+      body !== undefined &&
+      typeof body.exitCode === "number" &&
+      Number.isFinite(body.exitCode)
+      ? body.exitCode
+      : undefined;
+    emitDiagnostic(diagnostics, "dap.lifecycle_event", {
+      sessionRef: runtime.sessionRef,
+      event: message.event,
+      elapsedMs: Math.max(0, now - runtime.createdAt),
+      ...(exitCode === undefined ? {} : { exitCode }),
+    });
+  }
+}
+
+function logTrackedDapClientMessage(
+  diagnostics: DiagnosticSink | undefined,
+  runtime: SessionRuntime,
+  message: unknown,
+): void {
+  if (
+    diagnostics === undefined ||
+    !isRecord(message) ||
+    message.type !== "request" ||
+    typeof message.command !== "string" ||
+    !TRACKED_DAP_COMMANDS.has(message.command)
+  ) {
+    return;
+  }
+  const now = Date.now();
+  const requestSeq = Number.isSafeInteger(message.seq)
+    ? (message.seq as number)
+    : undefined;
+  if (requestSeq !== undefined) {
+    runtime.pendingDapRequests.delete(requestSeq);
+    if (runtime.pendingDapRequests.size >= MAX_PENDING_DAP_DIAGNOSTICS) {
+      const oldest = runtime.pendingDapRequests.keys().next().value;
+      if (oldest !== undefined) {
+        runtime.pendingDapRequests.delete(oldest);
+      }
+    }
+    runtime.pendingDapRequests.set(
+      requestSeq,
+      Object.freeze({ command: message.command, startedAt: now }),
+    );
+  }
+  emitDiagnostic(diagnostics, "dap.request", {
+    sessionRef: runtime.sessionRef,
+    command: message.command,
+    phase: runtime.projector.snapshot().phase,
+    pendingCount: runtime.pendingDapRequests.size,
+    elapsedMs: Math.max(0, now - runtime.createdAt),
+    ...(requestSeq === undefined ? {} : { requestSeq }),
+  });
+}
+
+function logTrackedDapAdapterMessage(
+  diagnostics: DiagnosticSink | undefined,
+  runtime: SessionRuntime,
+  message: unknown,
+): void {
+  if (
+    diagnostics === undefined ||
+    !isRecord(message) ||
+    message.type !== "response" ||
+    typeof message.command !== "string" ||
+    !TRACKED_DAP_COMMANDS.has(message.command)
+  ) {
+    return;
+  }
+  const now = Date.now();
+  const requestSeq = Number.isSafeInteger(message.request_seq)
+    ? (message.request_seq as number)
+    : undefined;
+  let requestElapsedMs: number | undefined;
+  if (requestSeq !== undefined) {
+    const pending = runtime.pendingDapRequests.get(requestSeq);
+    runtime.pendingDapRequests.delete(requestSeq);
+    if (pending !== undefined && pending.command === message.command) {
+      requestElapsedMs = Math.max(0, now - pending.startedAt);
+    }
+  }
+  emitDiagnostic(diagnostics, "dap.response", {
+    sessionRef: runtime.sessionRef,
+    command: message.command,
+    success: message.success === true,
+    phase: runtime.projector.snapshot().phase,
+    pendingCount: runtime.pendingDapRequests.size,
+    elapsedMs: Math.max(0, now - runtime.createdAt),
+    ...(requestSeq === undefined ? {} : { requestSeq }),
+    ...(requestElapsedMs === undefined ? {} : { requestElapsedMs }),
+  });
+}
+
+function logFailedControlResponse(
+  diagnostics: DiagnosticSink | undefined,
+  sessionRef: string,
+  message: unknown,
+): void {
+  if (
+    diagnostics === undefined ||
+    !isRecord(message) ||
+    message.type !== "response" ||
+    message.success !== false ||
+    typeof message.command !== "string" ||
+    !CONTROL_DIAGNOSTIC_COMMANDS.has(message.command)
+  ) {
+    return;
+  }
+  const detail = typeof message.message === "string" && message.message.length > 0
+    ? sanitizeDiagnosticText(message.message)
+    : undefined;
+  emitDiagnostic(diagnostics, "adapter.control_response_failed", {
+    sessionRef,
+    command: message.command,
+    ...(detail === undefined ? {} : { detail }),
+  });
+}
+
+function logStoppedAndThreadEvent(
+  diagnostics: DiagnosticSink | undefined,
+  sessionRef: string,
+  message: unknown,
+  before: DebugSessionState,
+  after: DebugSessionState,
+): void {
+  if (
+    diagnostics === undefined ||
+    !isRecord(message) ||
+    message.type !== "event" ||
+    typeof message.event !== "string" ||
+    !isRecord(message.body)
+  ) {
+    return;
+  }
+  const body = message.body;
+  if (message.event === "stopped") {
+    const reason = typeof body.reason === "string" && body.reason.length > 0
+      ? sanitizeDiagnosticText(body.reason)
+      : undefined;
+    const threadId = Number.isSafeInteger(body.threadId)
+      ? (body.threadId as number)
+      : undefined;
+    emitDiagnostic(diagnostics, "dap.stopped_event", {
+      sessionRef,
+      ...(reason === undefined ? {} : { reason }),
+      ...(threadId === undefined ? {} : { threadId }),
+      stopGeneration: after.stopGeneration,
+    });
+    return;
+  }
+  if (message.event === "thread") {
+    const reason = body.reason === "started" || body.reason === "exited"
+      ? body.reason
+      : undefined;
+    if (reason === undefined) {
+      return;
+    }
+    const threadId = Number.isSafeInteger(body.threadId)
+      ? (body.threadId as number)
+      : undefined;
+    const invalidatedStoppedThread =
+      before.phase === "stopped" &&
+      after.phase === "stopped" &&
+      before.threadId !== undefined &&
+      after.threadId === undefined;
+    emitDiagnostic(diagnostics, "dap.thread_event", {
+      sessionRef,
+      reason,
+      ...(threadId === undefined ? {} : { threadId }),
+      invalidatedStoppedThread,
+    });
+  }
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function workspacePathKey(value: string): string {
+  const resolved = path.resolve(value);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
 function isUnitySession(session: vscode.DebugSession): boolean {

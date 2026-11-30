@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from "vitest";
 import type * as vscode from "vscode";
 
 import { SessionCommandQueue } from "../../src/debug/commandQueue.js";
+import { DapGateway } from "../../src/debug/dapGateway.js";
+import type { DiagnosticSink } from "../../src/debug/diagnostics.js";
 import { SessionRegistry } from "../../src/debug/sessionRegistry.js";
 import type { DebugSessionState } from "../../src/debug/stateProjector.js";
 import type { PublicEditorTarget } from "../../src/dependencyAdapter.js";
@@ -55,6 +57,10 @@ interface HarnessOptions {
   readonly stateForSession?: (
     session: vscode.DebugSession,
   ) => DebugSessionState | undefined;
+  readonly stopDebugging?: (session: vscode.DebugSession) => PromiseLike<void>;
+  readonly stopDebuggingTimeoutMs?: number;
+  readonly dap?: DapGateway;
+  readonly diagnostics?: DiagnosticSink;
 }
 
 function harness(options: HarnessOptions = {}) {
@@ -71,7 +77,7 @@ function harness(options: HarnessOptions = {}) {
     states.set(session.id, state("starting"));
     return { sessionId: session.id, targetId };
   });
-  const stopDebugging = vi.fn(async () => undefined);
+  const stopDebugging = vi.fn(options.stopDebugging ?? (async () => undefined));
   const breakpointRegistry = {
     list: vi.fn(() => []),
     add: vi.fn(() => ({ breakpointRef: "breakpoint-1" })),
@@ -80,7 +86,7 @@ function harness(options: HarnessOptions = {}) {
   const dispatcher = new ToolDispatcher({
     dependency: { discoverTargets, startAttach },
     sessions,
-    queue: new SessionCommandQueue(),
+    queue: new SessionCommandQueue(options.diagnostics),
     breakpoints: breakpointRegistry,
     workspace: {
       isTrusted: () => trusted,
@@ -88,6 +94,9 @@ function harness(options: HarnessOptions = {}) {
     },
     debug: { stopDebugging },
     stateForSession: options.stateForSession ?? ((session) => states.get(session.id)),
+    dap: options.dap,
+    stopDebuggingTimeoutMs: options.stopDebuggingTimeoutMs,
+    diagnostics: options.diagnostics,
     now: () => now,
   });
   return {
@@ -465,6 +474,7 @@ describe("ToolDispatcher lifecycle tools", () => {
     });
 
     await expect(attaching).rejects.toMatchObject({ code: "CANCELLED" });
+    sessions.register(debugSession("second-tracked-session"), true);
     await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toEqual({
       session: null,
       state: "not-attached",
@@ -777,13 +787,18 @@ describe("ToolDispatcher lifecycle tools", () => {
     expect(stopDebugging).toHaveBeenCalledWith(live);
   });
 
-  it("serializes explicit termination behind the same session write queue", async () => {
+  it("runs explicit termination independently of a stalled DAP write queue and blocks concurrent duplicates and new DAP requests", async () => {
     let finishRequest!: () => void;
     const customRequest = vi.fn(async () => {
       await new Promise<void>((resolve) => { finishRequest = resolve; });
       return {};
     });
-    const { dispatcher, sessions, stopDebugging } = harness();
+    let finishStop!: () => void;
+    const diagnostics: Array<{ event: string; details?: Record<string, unknown> }> = [];
+    const { dispatcher, sessions, stopDebugging } = harness({
+      stopDebugging: () => new Promise<void>((resolve) => { finishStop = resolve; }),
+      diagnostics: (event, details) => { diagnostics.push({ event, details }); },
+    });
     const live = debugSession("live-session", firstRoot, customRequest);
     const selection = sessions.register(live, true)!;
     const exception = dispatcher.call("unity_debug_set_exception_breakpoints", {
@@ -792,53 +807,452 @@ describe("ToolDispatcher lifecycle tools", () => {
     }, "client-1");
     await Promise.resolve();
     await Promise.resolve();
+
     const terminate = dispatcher.call("unity_debug_disconnect", {
       sessionRef: selection.sessionRef,
       terminateSession: true,
     }, "client-2");
     await Promise.resolve();
-    const stopsBeforeRelease = stopDebugging.mock.calls.length;
-    finishRequest();
 
-    await Promise.all([exception, terminate]);
-    expect(stopsBeforeRelease).toBe(0);
+    // Termination bypassed the stalled DAP queue and invoked stopDebugging immediately.
     expect(stopDebugging).toHaveBeenCalledOnce();
     expect(stopDebugging).toHaveBeenCalledWith(live);
-  });
 
-  it("cancels a queued explicit termination before stopDebugging", async () => {
-    let finishRequest!: () => void;
-    const customRequest = vi.fn(async () => {
-      await new Promise<void>((resolve) => { finishRequest = resolve; });
-      return {};
-    });
-    const { dispatcher, sessions, stopDebugging } = harness();
-    const selection = sessions.register(
-      debugSession("live-session", firstRoot, customRequest),
-      true,
-    )!;
-    const exception = dispatcher.call("unity_debug_set_exception_breakpoints", {
-      sessionRef: selection.sessionRef,
-      mode: "uncaught",
-    }, "client-1");
-    await Promise.resolve();
-    await Promise.resolve();
-    const controller = new AbortController();
-    const terminate = dispatcher.call("unity_debug_disconnect", {
+    // Concurrent duplicate termination on the same session is rejected.
+    await expect(dispatcher.call("unity_debug_disconnect", {
       sessionRef: selection.sessionRef,
       terminateSession: true,
-    }, "client-2", controller.signal);
-    controller.abort();
+    }, "client-3")).rejects.toMatchObject({
+      code: "DAP_FAILURE",
+      retryable: true,
+      currentState: "terminating",
+    });
+
+    // New DAP requests are rejected while termination is in progress.
+    await expect(dispatcher.call("unity_debug_set_exception_breakpoints", {
+      sessionRef: selection.sessionRef,
+      mode: "all",
+    }, "client-4")).rejects.toMatchObject({
+      code: "DAP_FAILURE",
+      retryable: true,
+      currentState: "terminating",
+    });
+    expect(customRequest).toHaveBeenCalledOnce();
+
+    finishStop();
     finishRequest();
 
+    await expect(terminate).resolves.toEqual({
+      sessionRef: selection.sessionRef,
+      terminated: true,
+    });
     await expect(exception).resolves.toMatchObject({ mode: "uncaught" });
-    await expect(terminate).rejects.toMatchObject({ code: "CANCELLED" });
+    expect(diagnostics.some((entry) => entry.event === "disconnect.blocked_duplicate")).toBe(true);
+    expect(diagnostics.some((entry) =>
+      entry.event === "dap.session_blocked_isolated" &&
+      entry.details?.isolation === "terminating"
+    )).toBe(true);
+  });
+
+  it("cancels an already-aborted explicit termination before calling stopDebugging", async () => {
+    const { dispatcher, sessions, stopDebugging } = harness();
+    const selection = sessions.register(debugSession("live-session", firstRoot), true)!;
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(dispatcher.call("unity_debug_disconnect", {
+      sessionRef: selection.sessionRef,
+      terminateSession: true,
+    }, "client-1", controller.signal)).rejects.toMatchObject({
+      code: "CANCELLED",
+      retryable: true,
+    });
     expect(stopDebugging).not.toHaveBeenCalled();
   });
 
-  it("clears selections and target capabilities on bridge disconnect", async () => {
+  it("keeps the termination token active after stopDebugging resolves until actual session removal, and preserves existing isolation when stopDebugging rejects", async () => {
+    let finishStop!: () => void;
+    const diagnostics: Array<{ event: string; details?: Record<string, unknown> }> = [];
+    const customRequest = vi.fn(async () => ({}));
+    const { dispatcher, sessions, states, stopDebugging } = harness({
+      stopDebugging: () => new Promise<void>((resolve) => { finishStop = resolve; }),
+      stopDebuggingTimeoutMs: 25,
+      dap: new DapGateway({ lightTimeoutMs: 25, inspectionTimeoutMs: 25 }),
+      diagnostics: (event, details) => { diagnostics.push({ event, details }); },
+    });
+    const live = debugSession("live-session", firstRoot, customRequest);
+    const selection = sessions.register(live, true)!;
+    states.set(live.id, state("running"));
+    await dispatcher.call("unity_debug_select_session", {
+      sessionRef: selection.sessionRef,
+    }, "client-1");
+
+    await expect(dispatcher.call("unity_debug_disconnect", {
+      sessionRef: selection.sessionRef,
+      terminateSession: true,
+    }, "client-1")).rejects.toMatchObject({
+      code: "TIMEOUT",
+      retryable: true,
+      currentState: "terminating_unconfirmed",
+    });
+
+    // Selection is NOT released because termination was not confirmed.
+    await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toMatchObject({
+      session: { sessionRef: selection.sessionRef },
+      state: "running",
+    });
+    // While timed-out stopDebugging is pending, duplicate termination and attach reuse stay blocked.
+    await expect(dispatcher.call("unity_debug_disconnect", {
+      sessionRef: selection.sessionRef,
+      terminateSession: true,
+    }, "client-1")).rejects.toMatchObject({
+      code: "DAP_FAILURE",
+      currentState: "terminating",
+    });
+    await listTargets(dispatcher);
+    await expect(dispatcher.call("unity_debug_attach", {
+      targetId: firstTarget.targetId,
+    }, "client-1")).rejects.toMatchObject({
+      code: "DAP_FAILURE",
+      currentState: "terminating",
+    });
+
+    // Late resolve of stopDebugging does NOT confirm session removal; terminating
+    // token stays held until actual session removal cleans up runtime state.
+    finishStop();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(diagnostics.some((entry) => entry.event === "disconnect.timeout")).toBe(true);
+    expect(diagnostics.some((entry) =>
+      entry.event === "disconnect.late_settled" && entry.details?.outcome === "resolved"
+    )).toBe(true);
+    await expect(dispatcher.call("unity_debug_set_exception_breakpoints", {
+      sessionRef: selection.sessionRef,
+      mode: "uncaught",
+    }, "client-1")).rejects.toMatchObject({
+      code: "DAP_FAILURE",
+      currentState: "terminating",
+    });
+    await expect(dispatcher.call("unity_debug_disconnect", {
+      sessionRef: selection.sessionRef,
+      terminateSession: true,
+    }, "client-1")).rejects.toMatchObject({
+      code: "DAP_FAILURE",
+      currentState: "terminating",
+    });
+    expect(customRequest).not.toHaveBeenCalled();
+
+    // Actual session removal clears the terminating token.
+    sessions.remove(live);
+    dispatcher.onSessionStateChanged(selection.sessionRef);
+
+    // Normal resolve of stopDebugging also keeps the termination token until session removal.
+    const secondLive = debugSession("normal-resolve-before-removal", firstRoot, customRequest);
+    const secondSelection = sessions.register(secondLive, true)!;
+    states.set(secondLive.id, state("running"));
+    stopDebugging.mockImplementationOnce(async () => undefined);
+    await expect(dispatcher.call("unity_debug_disconnect", {
+      sessionRef: secondSelection.sessionRef,
+      terminateSession: true,
+    }, "client-1")).resolves.toEqual({
+      sessionRef: secondSelection.sessionRef,
+      terminated: true,
+    });
+    await expect(dispatcher.call("unity_debug_set_exception_breakpoints", {
+      sessionRef: secondSelection.sessionRef,
+      mode: "uncaught",
+    }, "client-1")).rejects.toMatchObject({
+      code: "DAP_FAILURE",
+      currentState: "terminating",
+    });
+    sessions.remove(secondLive);
+    dispatcher.onSessionStateChanged(secondSelection.sessionRef);
+
+    // Rejecting stopDebugging clears ONLY the terminating token so disconnect can be retried,
+    // while preserving any prior mutation_uncertain isolation on the session.
+    const hungCustomRequest = vi.fn(() => new Promise<unknown>(() => undefined));
+    const isolatedLive = debugSession("isolated-reject-stop", firstRoot, hungCustomRequest);
+    const isolatedSelection = sessions.register(isolatedLive, true)!;
+    states.set(isolatedLive.id, state("running"));
+    await expect(dispatcher.call("unity_debug_set_exception_breakpoints", {
+      sessionRef: isolatedSelection.sessionRef,
+      mode: "uncaught",
+    }, "client-1")).rejects.toMatchObject({
+      code: "TIMEOUT",
+      retryable: false,
+      currentState: "uncertain_after_timeout",
+    });
+
+    stopDebugging.mockImplementationOnce(async () => {
+      throw new Error("stopDebugging temporarily failed");
+    });
+    await expect(dispatcher.call("unity_debug_disconnect", {
+      sessionRef: isolatedSelection.sessionRef,
+      terminateSession: true,
+    }, "client-1")).rejects.toMatchObject({
+      code: "DAP_FAILURE",
+    });
+
+    // Existing mutation_uncertain isolation is STILL intact after stopDebugging rejected.
+    await expect(dispatcher.call("unity_debug_set_exception_breakpoints", {
+      sessionRef: isolatedSelection.sessionRef,
+      mode: "all",
+    }, "client-1")).rejects.toMatchObject({
+      code: "DAP_FAILURE",
+      retryable: false,
+      currentState: "uncertain_after_timeout",
+    });
+
+    // Retry of disconnect(terminateSession: true) is allowed because the failed termination token cleared.
+    stopDebugging.mockImplementationOnce(async () => undefined);
+    await expect(dispatcher.call("unity_debug_disconnect", {
+      sessionRef: isolatedSelection.sessionRef,
+      terminateSession: true,
+    }, "client-1")).resolves.toEqual({
+      sessionRef: isolatedSelection.sessionRef,
+      terminated: true,
+    });
+    sessions.remove(isolatedLive);
+    dispatcher.onSessionStateChanged(isolatedSelection.sessionRef);
+
+    // Post-dispatch cancellation during stopDebugging returns CANCELLED retryable:false and keeps selection.
+    const cancelLive = debugSession("cancel-stop-session", firstRoot);
+    const cancelSelection = sessions.register(cancelLive, true)!;
+    states.set(cancelLive.id, state("running"));
+    await dispatcher.call("unity_debug_select_session", {
+      sessionRef: cancelSelection.sessionRef,
+    }, "client-1");
+    let finishCancelStop!: () => void;
+    stopDebugging.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { finishCancelStop = resolve; }),
+    );
+    const controller = new AbortController();
+    const pending = dispatcher.call("unity_debug_disconnect", {
+      sessionRef: cancelSelection.sessionRef,
+      terminateSession: true,
+    }, "client-1", controller.signal);
+    await Promise.resolve();
+    controller.abort();
+
+    await expect(pending).rejects.toMatchObject({
+      code: "CANCELLED",
+      retryable: false,
+      currentState: "terminating_unconfirmed",
+    });
+    await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toMatchObject({
+      session: { sessionRef: cancelSelection.sessionRef },
+    });
+    finishCancelStop();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+  it("blocks MCP add_breakpoint and remove_breakpoint while any active session is isolated or terminating, while preserving pre-session breakpoint configuration", async () => {
+    const diagnostics: Array<{ event: string; details?: Record<string, unknown> }> = [];
+    let settleRead!: (value: unknown) => void;
+    const customRequest = vi.fn(async (command: string) => {
+      if (command === "threads") {
+        return await new Promise((resolve) => { settleRead = resolve; });
+      }
+      if (command === "setExceptionBreakpoints") {
+        return await new Promise(() => undefined);
+      }
+      return {};
+    });
+    let finishStop!: () => void;
+    const {
+      dispatcher,
+      sessions,
+      states,
+      breakpointRegistry,
+    } = harness({
+      dap: new DapGateway({ lightTimeoutMs: 25, inspectionTimeoutMs: 25 }),
+      stopDebugging: () => new Promise<void>((resolve) => { finishStop = resolve; }),
+      diagnostics: (event, details) => { diagnostics.push({ event, details }); },
+    });
+
+    // 1. Pre-session breakpoint configuration (no active session) still succeeds.
+    await expect(dispatcher.call("unity_debug_add_breakpoint", {
+      sourcePath: `${firstRoot}\\Player.cs`,
+      line: 10,
+    }, "client-1")).resolves.toEqual({
+      breakpoint: { breakpointRef: "breakpoint-1" },
+    });
+    await expect(dispatcher.call("unity_debug_remove_breakpoint", {
+      breakpointRef: "breakpoint-1",
+    }, "client-1")).resolves.toEqual({
+      breakpointRef: "breakpoint-1",
+      removed: true,
+    });
+    expect(breakpointRegistry.add).toHaveBeenCalledTimes(1);
+    expect(breakpointRegistry.remove).toHaveBeenCalledTimes(1);
+
+    // 2. Register a stopped session and isolate it as read_in_flight.
+    const live = debugSession("bp-guard-session", firstRoot, customRequest);
+    const selection = sessions.register(live, true)!;
+    states.set(live.id, state("stopped"));
+    await expect(dispatcher.call("unity_debug_threads", {
+      sessionRef: selection.sessionRef,
+    }, "client-1")).rejects.toMatchObject({
+      code: "TIMEOUT",
+      currentState: "adapter_unresponsive",
+    });
+
+    await expect(dispatcher.call("unity_debug_add_breakpoint", {
+      sourcePath: `${firstRoot}\\Player.cs`,
+      line: 12,
+    }, "client-1")).rejects.toMatchObject({
+      code: "TIMEOUT",
+      retryable: true,
+      currentState: "adapter_unresponsive",
+    });
+    await expect(dispatcher.call("unity_debug_remove_breakpoint", {
+      breakpointRef: "breakpoint-1",
+    }, "client-1")).rejects.toMatchObject({
+      code: "TIMEOUT",
+      retryable: true,
+      currentState: "adapter_unresponsive",
+    });
+    expect(breakpointRegistry.add).toHaveBeenCalledTimes(1);
+    expect(breakpointRegistry.remove).toHaveBeenCalledTimes(1);
+
+    // Recover read_in_flight -> breakpoint mutations are permitted again.
+    settleRead({ threads: [{ id: 1, name: "Main" }] });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await expect(dispatcher.call("unity_debug_add_breakpoint", {
+      sourcePath: `${firstRoot}\\Player.cs`,
+      line: 14,
+    }, "client-1")).resolves.toEqual({
+      breakpoint: { breakpointRef: "breakpoint-1" },
+    });
+    expect(breakpointRegistry.add).toHaveBeenCalledTimes(2);
+
+    // 3. Isolate as mutation_uncertain -> breakpoint mutations blocked.
+    await expect(dispatcher.call("unity_debug_set_exception_breakpoints", {
+      sessionRef: selection.sessionRef,
+      mode: "uncaught",
+    }, "client-1")).rejects.toMatchObject({
+      code: "TIMEOUT",
+      retryable: false,
+      currentState: "uncertain_after_timeout",
+    });
+    await expect(dispatcher.call("unity_debug_add_breakpoint", {
+      sourcePath: `${firstRoot}\\Player.cs`,
+      line: 16,
+    }, "client-1")).rejects.toMatchObject({
+      code: "DAP_FAILURE",
+      retryable: false,
+      currentState: "uncertain_after_timeout",
+    });
+    await expect(dispatcher.call("unity_debug_remove_breakpoint", {
+      breakpointRef: "breakpoint-1",
+    }, "client-1")).rejects.toMatchObject({
+      code: "DAP_FAILURE",
+      retryable: false,
+      currentState: "uncertain_after_timeout",
+    });
+    expect(breakpointRegistry.add).toHaveBeenCalledTimes(2);
+    expect(breakpointRegistry.remove).toHaveBeenCalledTimes(1);
+
+    // 4. Begin termination -> breakpoint mutations blocked with terminating even after stopDebugging resolves until removal.
+    const terminating = dispatcher.call("unity_debug_disconnect", {
+      sessionRef: selection.sessionRef,
+      terminateSession: true,
+    }, "client-1");
+    await Promise.resolve();
+    await expect(dispatcher.call("unity_debug_add_breakpoint", {
+      sourcePath: `${firstRoot}\\Player.cs`,
+      line: 18,
+    }, "client-1")).rejects.toMatchObject({
+      code: "DAP_FAILURE",
+      currentState: "terminating",
+    });
+    finishStop();
+    await expect(terminating).resolves.toEqual({
+      sessionRef: selection.sessionRef,
+      terminated: true,
+    });
+    await expect(dispatcher.call("unity_debug_remove_breakpoint", {
+      breakpointRef: "breakpoint-1",
+    }, "client-1")).rejects.toMatchObject({
+      code: "DAP_FAILURE",
+      currentState: "terminating",
+    });
+
+    // After actual session removal, breakpoint mutations succeed again.
+    sessions.remove(live);
+    dispatcher.onSessionStateChanged(selection.sessionRef);
+    await expect(dispatcher.call("unity_debug_remove_breakpoint", {
+      breakpointRef: "breakpoint-1",
+    }, "client-1")).resolves.toEqual({
+      breakpointRef: "breakpoint-1",
+      removed: true,
+    });
+    expect(breakpointRegistry.remove).toHaveBeenCalledTimes(2);
+    expect(diagnostics.some((entry) =>
+      entry.event === "dap.session_blocked_isolated" &&
+      entry.details?.scope === "mcp_breakpoint_change"
+    )).toBe(true);
+  });
+
+  it("isolates the session as mutation_uncertain when setExceptionBreakpoints times out or cancels after dispatch", async () => {
+    const customRequest = vi.fn(() => new Promise<unknown>(() => undefined));
+    const { dispatcher, sessions, states } = harness({
+      dap: new DapGateway({ lightTimeoutMs: 25, inspectionTimeoutMs: 30 }),
+    });
+    const live = debugSession("stalled-exbp", firstRoot, customRequest);
+    const selection = sessions.register(live, true)!;
+    states.set(live.id, state("running"));
+
+    await expect(dispatcher.call("unity_debug_set_exception_breakpoints", {
+      sessionRef: selection.sessionRef,
+      mode: "uncaught",
+    }, "client-1")).rejects.toMatchObject({
+      code: "TIMEOUT",
+      retryable: false,
+      currentState: "uncertain_after_timeout",
+    });
+
+    // Subsequent DAP calls fail closed until the session is terminated.
+    await expect(dispatcher.call("unity_debug_set_exception_breakpoints", {
+      sessionRef: selection.sessionRef,
+      mode: "all",
+    }, "client-1")).rejects.toMatchObject({
+      code: "DAP_FAILURE",
+      retryable: false,
+      currentState: "uncertain_after_timeout",
+    });
+    expect(customRequest).toHaveBeenCalledOnce();
+
+    // Post-dispatch cancel on a fresh session also yields CANCELLED retryable:false.
+    const secondCustomRequest = vi.fn(() => new Promise<unknown>(() => undefined));
+    const secondLive = debugSession("cancelled-exbp", firstRoot, secondCustomRequest);
+    const secondSelection = sessions.register(secondLive, true)!;
+    states.set(secondLive.id, state("running"));
+    const controller = new AbortController();
+    const pending = dispatcher.call("unity_debug_set_exception_breakpoints", {
+      sessionRef: secondSelection.sessionRef,
+      mode: "uncaught",
+    }, "client-1", controller.signal);
+    await Promise.resolve();
+    controller.abort();
+
+    await expect(pending).rejects.toMatchObject({
+      code: "CANCELLED",
+      retryable: false,
+      currentState: "uncertain_after_cancel",
+    });
+    await expect(dispatcher.call("unity_debug_set_exception_breakpoints", {
+      sessionRef: secondSelection.sessionRef,
+      mode: "all",
+    }, "client-1")).rejects.toMatchObject({
+      code: "DAP_FAILURE",
+      retryable: false,
+      currentState: "uncertain_after_timeout",
+    });
+  });
+
+  it("clears target capabilities on bridge disconnect and lets a new client auto-select", async () => {
     const { dispatcher, sessions, startAttach } = harness();
-    sessions.register(debugSession("live-session"), true);
+    const selection = sessions.register(debugSession("live-session"), true)!;
     await listTargets(dispatcher);
     await dispatcher.call(
       "unity_debug_attach",
@@ -848,10 +1262,9 @@ describe("ToolDispatcher lifecycle tools", () => {
 
     dispatcher.onDisconnect("client-1");
 
-    await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toEqual({
-      session: null,
-      state: "not-attached",
-      eventSequence: 0,
+    await expect(dispatcher.call("unity_debug_status", {}, "client-1")).resolves.toMatchObject({
+      session: { sessionRef: selection.sessionRef, tracked: true },
+      state: "starting",
     });
     await expect(
       dispatcher.call("unity_debug_attach", { targetId: firstTarget.targetId }, "client-1"),

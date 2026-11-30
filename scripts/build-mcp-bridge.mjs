@@ -160,7 +160,7 @@ async function smokeTest(executablePath, options) {
   let timeout;
   let childClosed = false;
   let stderr = "";
-  const stdoutValidator = new SmokeStdoutValidator({ expectedToolCount: 19 });
+  const stdoutValidator = new SmokeStdoutValidator({ expectedToolCount: 23 });
   try {
     child = spawn(executablePath, childArgs, {
       cwd: repositoryRoot,
@@ -229,7 +229,7 @@ async function smokeTest(executablePath, options) {
     const messages = stdoutValidator.finish();
     const initialized = messages.get(1);
     const tools = messages.get(2)?.result?.tools;
-    if (initialized?.result === undefined || !Array.isArray(tools) || tools.length !== 19) {
+    if (initialized?.result === undefined || !Array.isArray(tools) || tools.length !== 23) {
       throw new Error("MCP bridge SEA failed initialize/list-tools smoke validation.");
     }
   } finally {

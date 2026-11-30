@@ -110,6 +110,7 @@ function harness(options: {
   readonly failCommands?: boolean;
   readonly platform?: NodeJS.Platform;
   readonly arch?: string;
+  readonly diagnostics?: ExtensionCompositionBoundary["diagnostics"];
 } = {}) {
   const log: string[] = [];
   const listeners: ListenerSet = {};
@@ -143,6 +144,7 @@ function harness(options: {
   const boundary: ExtensionCompositionBoundary = {
     platform: options.platform ?? "win32",
     arch: options.arch ?? "x64",
+    diagnostics: options.diagnostics,
     hasRequiredCapabilities: () => true,
     getDebuggerExtension: () => ({
       activate: vi.fn(async () => {
@@ -153,6 +155,7 @@ function harness(options: {
     isWorkspaceTrusted: () => true,
     workspaceRoots: () => [WORKSPACE_ROOT],
     stopDebugging: vi.fn(async () => undefined),
+    startDebugging: vi.fn(async () => false),
     activeDebugSession: () => options.activeSession as unknown as vscode.DebugSession,
     onDidStartDebugSession(listener) {
       log.push("register:start");
@@ -700,5 +703,680 @@ describe("MCP companion extension composition", () => {
       "dispose:terminate",
       "dispose:start",
     ]);
+  });
+
+  it("tracks IDE-initiated continue and step responses through onWillReceiveMessage and logs safe diagnostics", async () => {
+    const diagnostics: Array<{ event: string; details?: Record<string, unknown> }> = [];
+    const active = session("secret-raw-session-id");
+    active.customRequest.mockImplementation(async (command: string) => {
+      if (command === "threads") {
+        return { threads: [{ id: 7, name: "Main Thread" }] };
+      }
+      return null;
+    });
+    const setup = harness({
+      diagnostics: (event, details) => {
+        diagnostics.push({ event, details });
+      },
+    });
+    const runtime = await activateWithDependencies(setup.context, setup.boundary);
+    const bridge = setup.bridge();
+
+    setup.listeners.start?.(active as unknown as vscode.DebugSession);
+    const tracker = await setup.listeners.tracker!.createDebugAdapterTracker(
+      active as unknown as vscode.DebugSession,
+    );
+    expect(tracker).toBeDefined();
+    tracker!.onDidSendMessage?.({ type: "response", command: "attach", success: true });
+    tracker!.onDidSendMessage?.({
+      type: "event",
+      event: "stopped",
+      body: { reason: "pause", threadId: 7 },
+    });
+
+    const threads = await request(bridge, "unity_debug_threads", {}) as {
+      threads: Array<{ threadRef: string }>;
+    };
+    expect(threads.threads).toHaveLength(1);
+
+    // IDE sends continue; state remains stopped until adapter responds with success.
+    tracker!.onWillReceiveMessage?.({
+      seq: 50,
+      type: "request",
+      command: "continue",
+      arguments: { threadId: 7 },
+    });
+    await expect(request(bridge, "unity_debug_status", {})).resolves.toMatchObject({
+      state: "stopped",
+      stopGeneration: 1,
+    });
+
+    // Adapter responds to continue with no continued event.
+    tracker!.onDidSendMessage?.({
+      type: "response",
+      request_seq: 50,
+      command: "continue",
+      success: true,
+      body: null,
+    });
+    await expect(request(bridge, "unity_debug_status", {})).resolves.toMatchObject({
+      state: "running",
+      stopGeneration: 2,
+    });
+
+    // Stale thread reference from before IDE continue cannot be used, and pause now succeeds.
+    await expect(request(bridge, "unity_debug_stack_trace", {
+      threadRef: threads.threads[0]!.threadRef,
+    })).rejects.toMatchObject({ code: "NOT_STOPPED" });
+    await expect(request(bridge, "unity_debug_pause", {})).resolves.toMatchObject({
+      state: "running",
+      transitioning: true,
+    });
+
+    // Failed adapter control response is recorded safely without leaking raw session ID.
+    tracker!.onDidSendMessage?.({
+      type: "response",
+      request_seq: 51,
+      command: "continue",
+      success: false,
+      message: "Not stopped at C:\\private\\Game.cs",
+    });
+
+    expect(diagnostics.map((entry) => entry.event)).toEqual([
+      "session.started",
+      "session.tracker_registered",
+      "dap.lifecycle_response",
+      "dap.stopped_event",
+      "selection.auto_selected",
+      "dap.request",
+      "dap.response",
+      "control.thread_lookup",
+      "control.request",
+      "dap.response",
+      "adapter.control_response_failed",
+    ]);
+    expect(diagnostics.find((entry) => entry.event === "dap.stopped_event")?.details).toMatchObject({
+      reason: "pause",
+      threadId: 7,
+      stopGeneration: 1,
+    });
+    expect(diagnostics.find((entry) => entry.event === "control.request")?.details).toMatchObject({
+      command: "pause",
+      threadId: 7,
+      threadSource: "threads",
+      retry: false,
+    });
+    const controlFailure = diagnostics.find(
+      (entry) => entry.event === "adapter.control_response_failed",
+    );
+    expect(controlFailure?.details).toMatchObject({
+      command: "continue",
+      detail: "Not stopped at <path>",
+    });
+    expect(JSON.stringify(diagnostics)).not.toContain("secret-raw-session-id");
+    expect(JSON.stringify(diagnostics)).not.toContain("C:\\\\private");
+
+    await runtime.dispose();
+  });
+
+  it("invalidates exited stopped thread without breaking stopGeneration or references, fails step closed, and continues via fresh threads", async () => {
+    const diagnostics: Array<{ event: string; details?: Record<string, unknown> }> = [];
+    const active = session("stopped-thread-exit-session");
+    active.customRequest.mockImplementation(async (command: string, body?: unknown) => {
+      if (command === "threads") {
+        return {
+          threads: [
+            { id: 1, name: "Thread #1" },
+            { id: 2, name: "Thread #2" },
+          ],
+        };
+      }
+      if (command === "stackTrace") {
+        return {
+          stackFrames: [{ id: 101, name: "Update", line: 10, column: 1 }],
+          totalFrames: 1,
+        };
+      }
+      if (command === "continue") {
+        expect(body).toEqual({ threadId: 1 });
+        return { allThreadsContinued: true };
+      }
+      return {};
+    });
+    const setup = harness({
+      diagnostics: (event, details) => {
+        diagnostics.push({ event, details });
+      },
+    });
+    const runtime = await activateWithDependencies(setup.context, setup.boundary);
+    const bridge = setup.bridge();
+
+    setup.listeners.start?.(active as unknown as vscode.DebugSession);
+    const tracker = await setup.listeners.tracker!.createDebugAdapterTracker(
+      active as unknown as vscode.DebugSession,
+    );
+    expect(tracker).toBeDefined();
+    tracker!.onDidSendMessage?.({
+      type: "response",
+      request_seq: 1,
+      command: "attach",
+      success: true,
+    });
+    tracker!.onDidSendMessage?.({
+      type: "event",
+      event: "stopped",
+      body: { reason: "pause", threadId: 5 },
+    });
+
+    // Capture a valid threadRef at stopGeneration 1 before thread 5 exits.
+    const listedThreads = await request(bridge, "unity_debug_threads", {}) as {
+      stopGeneration: number;
+      threads: Array<{ threadRef: string; name: string }>;
+    };
+    expect(listedThreads.stopGeneration).toBe(1);
+
+    // Thread 5 exits while stopped; state.threadId is invalidated, but stopGeneration and refs stay valid.
+    tracker!.onDidSendMessage?.({
+      type: "event",
+      event: "thread",
+      body: { reason: "started", threadId: 7 },
+    });
+    tracker!.onDidSendMessage?.({
+      type: "event",
+      event: "thread",
+      body: { reason: "exited", threadId: 5 },
+    });
+
+    await expect(request(bridge, "unity_debug_status", {})).resolves.toMatchObject({
+      state: "stopped",
+      stopGeneration: 1,
+    });
+    await expect(request(bridge, "unity_debug_stack_trace", {
+      threadRef: listedThreads.threads[0]!.threadRef,
+    })).resolves.toMatchObject({
+      state: "stopped",
+      stopGeneration: 1,
+    });
+
+    // Step fails closed because the stopped thread (5) exited.
+    await expect(request(bridge, "unity_debug_step", { kind: "over" }))
+      .rejects.toMatchObject({
+        code: "DAP_FAILURE",
+        currentState: "stopped",
+        retryable: false,
+      });
+
+    // Continue falls back to fresh threads and uses live Thread #1.
+    await expect(request(bridge, "unity_debug_continue", {})).resolves.toMatchObject({
+      state: "running",
+      transitioning: true,
+    });
+
+    expect(diagnostics.some((entry) =>
+      entry.event === "dap.thread_event" &&
+      entry.details?.reason === "started" &&
+      entry.details?.threadId === 7 &&
+      entry.details?.invalidatedStoppedThread === false
+    )).toBe(true);
+    expect(diagnostics.some((entry) =>
+      entry.event === "dap.thread_event" &&
+      entry.details?.reason === "exited" &&
+      entry.details?.threadId === 5 &&
+      entry.details?.invalidatedStoppedThread === true
+    )).toBe(true);
+    expect(diagnostics.some((entry) =>
+      entry.event === "control.step_rejected" &&
+      entry.details?.reason === "stopped_thread_unavailable"
+    )).toBe(true);
+    expect(diagnostics.some((entry) =>
+      entry.event === "control.request" &&
+      entry.details?.command === "continue" &&
+      entry.details?.threadId === 1 &&
+      entry.details?.threadSource === "threads_fallback"
+    )).toBe(true);
+
+    await runtime.dispose();
+  });
+
+  it("auto-selects a newly F5-reconnected sole session after IDE disconnect without an intervening status call", async () => {
+    const first = session("ide-first-session");
+    first.customRequest.mockImplementation(async (command: string) =>
+      command === "threads" ? { threads: [{ id: 1, name: "Thread #1" }] } : {}
+    );
+    const second = session("ide-reconnected-session");
+    second.customRequest.mockImplementation(async (command: string) =>
+      command === "threads" ? { threads: [{ id: 2, name: "Thread #2" }] } : {}
+    );
+
+    const setup = harness();
+    const runtime = await activateWithDependencies(setup.context, setup.boundary);
+    const bridge = setup.bridge();
+
+    // 1. First F5 session attaches and is auto-selected.
+    setup.listeners.start?.(first as unknown as vscode.DebugSession);
+    const firstTracker = await setup.listeners.tracker!.createDebugAdapterTracker(
+      first as unknown as vscode.DebugSession,
+    );
+    firstTracker!.onDidSendMessage?.({ type: "response", command: "attach", success: true });
+    const firstStatus = await request(bridge, "unity_debug_status", {}) as {
+      session: { sessionRef: string };
+      state: string;
+    };
+    expect(firstStatus.state).toBe("running");
+
+    // 2. IDE disconnects first session, then user immediately presses F5 for a new session.
+    setup.listeners.terminate?.(first as unknown as vscode.DebugSession);
+    await Promise.resolve();
+
+    setup.listeners.start?.(second as unknown as vscode.DebugSession);
+    const secondTracker = await setup.listeners.tracker!.createDebugAdapterTracker(
+      second as unknown as vscode.DebugSession,
+    );
+    secondTracker!.onDidSendMessage?.({ type: "response", command: "attach", success: true });
+
+    // 3. First MCP tool call after reconnect is pause({}) directly (no status/select_session first).
+    const paused = await request(bridge, "unity_debug_pause", {}) as {
+      sessionRef: string;
+      state: string;
+      transitioning: boolean;
+    };
+    expect(paused.sessionRef).not.toBe(firstStatus.session.sessionRef);
+    expect(paused.state).toBe("running");
+    expect(paused.transitioning).toBe(true);
+    expect(second.customRequest).toHaveBeenCalledWith("pause", { threadId: 2 });
+
+    await expect(request(bridge, "unity_debug_status", {})).resolves.toMatchObject({
+      session: { sessionRef: paused.sessionRef, tracked: true },
+      state: "running",
+    });
+
+    await runtime.dispose();
+  });
+
+  it("handles F5 lifecycle, DAP init diagnostics, and idempotent tracker/session termination in both orders", async () => {
+    const diagnostics: Array<{ event: string; details?: Record<string, unknown> }> = [];
+    const setup = harness({
+      diagnostics: (event, details) => diagnostics.push({ event, details }),
+    });
+    const runtime = await activateWithDependencies(setup.context, setup.boundary);
+    const bridge = setup.bridge();
+
+    // Order 1: normal F5 start -> onDidTerminateDebugSession -> tracker onWillStopSession/onExit
+    const first = session("f5-session-1");
+    setup.listeners.start?.(first as unknown as vscode.DebugSession);
+    const firstTracker = await setup.listeners.tracker!.createDebugAdapterTracker(
+      first as unknown as vscode.DebugSession,
+    );
+    firstTracker!.onWillStartSession?.();
+    firstTracker!.onWillReceiveMessage?.({
+      seq: 1,
+      type: "request",
+      command: "initialize",
+      arguments: { secretClientArg: "DO_NOT_LOG" },
+    });
+    firstTracker!.onDidSendMessage?.({
+      type: "response",
+      request_seq: 1,
+      command: "initialize",
+      success: true,
+      body: { secretCapabilities: "DO_NOT_LOG" },
+    });
+    firstTracker!.onWillReceiveMessage?.({
+      seq: 2,
+      type: "request",
+      command: "attach",
+      arguments: { endPoint: "127.0.0.1:10000" },
+    });
+    firstTracker!.onDidSendMessage?.({
+      type: "response",
+      request_seq: 2,
+      command: "attach",
+      success: true,
+    });
+    firstTracker!.onDidSendMessage?.({ type: "event", event: "initialized" });
+    firstTracker!.onWillReceiveMessage?.({
+      seq: 3,
+      type: "request",
+      command: "configurationDone",
+    });
+    firstTracker!.onDidSendMessage?.({
+      type: "response",
+      request_seq: 3,
+      command: "configurationDone",
+      success: true,
+    });
+
+    await expect(request(bridge, "unity_debug_status", {})).resolves.toMatchObject({
+      state: "running",
+      session: { tracked: true },
+    });
+
+    setup.listeners.terminate?.(first as unknown as vscode.DebugSession);
+    await Promise.resolve();
+    firstTracker!.onWillStopSession?.();
+    firstTracker!.onExit?.(0, undefined);
+    await Promise.resolve();
+
+    await expect(request(bridge, "unity_debug_list_sessions", {})).resolves.toEqual({
+      sessions: [],
+    });
+    await expect(request(bridge, "unity_debug_status", {})).resolves.toEqual({
+      session: null,
+      state: "not-attached",
+      eventSequence: 0,
+    });
+
+    // Order 2: tracker onWillStopSession -> onExit -> onDidTerminateDebugSession
+    const second = session("f5-session-2");
+    setup.listeners.start?.(second as unknown as vscode.DebugSession);
+    const secondTracker = await setup.listeners.tracker!.createDebugAdapterTracker(
+      second as unknown as vscode.DebugSession,
+    );
+    secondTracker!.onDidSendMessage?.({
+      type: "response",
+      request_seq: 10,
+      command: "attach",
+      success: true,
+    });
+    const waitingTerminated = request(bridge, "unity_debug_wait_for_event", {
+      afterSequence: 0,
+      kinds: ["terminated"],
+      timeoutMs: 1_000,
+    }) as Promise<{ event: { kind: string } }>;
+
+    secondTracker!.onWillStopSession?.();
+    await expect(request(bridge, "unity_debug_status", {})).resolves.toMatchObject({
+      state: "running",
+    });
+    secondTracker!.onExit?.(0, undefined);
+    setup.listeners.terminate?.(second as unknown as vscode.DebugSession);
+
+    await expect(waitingTerminated).resolves.toMatchObject({
+      event: { kind: "terminated" },
+    });
+    await Promise.resolve();
+    await expect(request(bridge, "unity_debug_list_sessions", {})).resolves.toEqual({
+      sessions: [],
+    });
+
+    expect(diagnostics.some((entry) =>
+      entry.event === "dap.lifecycle_request" && entry.details?.command === "initialize"
+    )).toBe(true);
+    expect(diagnostics.some((entry) =>
+      entry.event === "dap.lifecycle_response" &&
+      entry.details?.command === "attach" &&
+      entry.details?.success === true
+    )).toBe(true);
+    expect(diagnostics.some((entry) =>
+      entry.event === "dap.lifecycle_event" && entry.details?.event === "initialized"
+    )).toBe(true);
+    expect(diagnostics.some((entry) => entry.event === "tracker.will_stop")).toBe(true);
+    expect(diagnostics.some((entry) => entry.event === "tracker.exit")).toBe(true);
+    expect(JSON.stringify(diagnostics)).not.toContain("DO_NOT_LOG");
+    expect(JSON.stringify(diagnostics)).not.toContain("127.0.0.1:10000");
+
+    await runtime.dispose();
+  });
+
+  it("records tracker.error without terminating a live session and cleans up failed starting sessions on onExit", async () => {
+    const diagnostics: Array<{ event: string; details?: Record<string, unknown> }> = [];
+    const setup = harness({
+      diagnostics: (event, details) => diagnostics.push({ event, details }),
+    });
+    const runtime = await activateWithDependencies(setup.context, setup.boundary);
+    const bridge = setup.bridge();
+
+    const live = session("live-with-error");
+    const liveTracker = await setup.listeners.tracker!.createDebugAdapterTracker(
+      live as unknown as vscode.DebugSession,
+    );
+    liveTracker!.onDidSendMessage?.({
+      type: "response",
+      command: "attach",
+      success: true,
+    });
+
+    // onError must NOT remove or terminate a live session by itself.
+    liveTracker!.onError?.(new Error("transient socket warning at C:\\private\\file.cs"));
+    await Promise.resolve();
+    await expect(request(bridge, "unity_debug_status", {})).resolves.toMatchObject({
+      state: "running",
+      session: { tracked: true },
+    });
+    expect(diagnostics.some((entry) =>
+      entry.event === "tracker.error" &&
+      entry.details?.detail === "transient socket warning at <path>"
+    )).toBe(true);
+
+    // Cleanup live session first, then verify a failed starting session cleans up via onExit alone.
+    setup.listeners.terminate?.(live as unknown as vscode.DebugSession);
+    await Promise.resolve();
+
+    const failedStarting = session("aborted-during-start");
+    const failedTracker = await setup.listeners.tracker!.createDebugAdapterTracker(
+      failedStarting as unknown as vscode.DebugSession,
+    );
+    await expect(request(bridge, "unity_debug_list_sessions", {})).resolves.toMatchObject({
+      sessions: [{ tracked: true, state: "starting" }],
+    });
+
+    // Adapter exits before attach completes, with NO onDidTerminateDebugSession event.
+    failedTracker!.onExit?.(1, undefined);
+    await Promise.resolve();
+    await expect(request(bridge, "unity_debug_list_sessions", {})).resolves.toEqual({
+      sessions: [],
+    });
+
+    await runtime.dispose();
+  });
+
+  it("protects a replacement runtime from delayed callbacks of a terminated tracker", async () => {
+    const original = session("reused-tracker-id");
+    const replacement = session("reused-tracker-id");
+    const setup = harness();
+    const runtime = await activateWithDependencies(setup.context, setup.boundary);
+    const bridge = setup.bridge();
+
+    const originalTracker = await setup.listeners.tracker!.createDebugAdapterTracker(
+      original as unknown as vscode.DebugSession,
+    );
+    originalTracker!.onDidSendMessage?.({
+      type: "response",
+      command: "attach",
+      success: true,
+    });
+    const firstStatus = await request(bridge, "unity_debug_status", {}) as {
+      session: { sessionRef: string };
+    };
+
+    // Original tracker exits, and BEFORE microtask cleanup a replacement session with same ID starts.
+    originalTracker!.onExit?.(0, undefined);
+    const replacementTracker = await setup.listeners.tracker!.createDebugAdapterTracker(
+      replacement as unknown as vscode.DebugSession,
+    );
+    replacementTracker!.onDidSendMessage?.({
+      type: "response",
+      command: "attach",
+      success: true,
+    });
+    await Promise.resolve();
+
+    // Delayed callbacks from the old tracker or old session object must not touch the replacement.
+    originalTracker!.onWillStopSession?.();
+    originalTracker!.onError?.(new Error("late old error"));
+    originalTracker!.onExit?.(1, "SIGTERM");
+    originalTracker!.onDidSendMessage?.({
+      type: "event",
+      event: "terminated",
+      body: {},
+    });
+    setup.listeners.terminate?.(original as unknown as vscode.DebugSession);
+    await Promise.resolve();
+
+    const listed = await request(bridge, "unity_debug_list_sessions", {}) as {
+      sessions: Array<{ sessionRef: string; state: string }>;
+    };
+    expect(listed.sessions).toHaveLength(1);
+    expect(listed.sessions[0]!.sessionRef).not.toBe(firstStatus.session.sessionRef);
+    expect(listed.sessions[0]!.state).toBe("running");
+
+    await runtime.dispose();
+  });
+
+  it("logs sanitized dap.request and dap.response diagnostics for threads, stackTrace, setBreakpoints, and evaluate without leaking request bodies or sensitive values", async () => {
+    const diagnostics: Array<{ event: string; details?: Record<string, unknown> }> = [];
+    const active = session("secret-session-for-dap-trace");
+    const setup = harness({
+      diagnostics: (event, details) => { diagnostics.push({ event, details }); },
+    });
+    const runtime = await activateWithDependencies(setup.context, setup.boundary);
+
+    const tracker = await setup.listeners.tracker!.createDebugAdapterTracker(
+      active as unknown as vscode.DebugSession,
+    );
+    tracker!.onDidSendMessage?.({
+      type: "response",
+      command: "attach",
+      success: true,
+    });
+
+    // External extension or IDE sends threads / stackTrace while running, plus setBreakpoints & evaluate with sensitive data.
+    tracker!.onWillReceiveMessage?.({
+      seq: 101,
+      type: "request",
+      command: "threads",
+      arguments: {},
+    });
+    tracker!.onWillReceiveMessage?.({
+      seq: 102,
+      type: "request",
+      command: "stackTrace",
+      arguments: { threadId: 7, startFrame: 0, levels: 20 },
+    });
+    tracker!.onWillReceiveMessage?.({
+      seq: 103,
+      type: "request",
+      command: "setBreakpoints",
+      arguments: {
+        source: { path: "C:\\secret\\MyMod\\SecretPatch.cs" },
+        breakpoints: [{ line: 42, condition: "apiKey == \"super-secret-token\"" }],
+      },
+    });
+    tracker!.onWillReceiveMessage?.({
+      seq: 104,
+      type: "request",
+      command: "evaluate",
+      arguments: {
+        frameId: 1,
+        expression: "secretPassword == \"hunter2\"",
+        context: "hover",
+      },
+    });
+
+    tracker!.onDidSendMessage?.({
+      type: "response",
+      request_seq: 101,
+      command: "threads",
+      success: true,
+      body: { threads: [{ id: 7, name: "Main Thread" }] },
+    });
+    tracker!.onDidSendMessage?.({
+      type: "response",
+      request_seq: 102,
+      command: "stackTrace",
+      success: false,
+      message: "Timeout reading stack at C:\\secret\\MyMod\\SecretPatch.cs",
+    });
+    tracker!.onDidSendMessage?.({
+      type: "response",
+      request_seq: 103,
+      command: "setBreakpoints",
+      success: true,
+      body: { breakpoints: [{ verified: true, source: { path: "C:\\secret\\MyMod\\SecretPatch.cs" } }] },
+    });
+    tracker!.onDidSendMessage?.({
+      type: "response",
+      request_seq: 104,
+      command: "evaluate",
+      success: false,
+      message: "Failed evaluating secretPassword == \"hunter2\"",
+    });
+
+    const dapRequests = diagnostics.filter((entry) => entry.event === "dap.request");
+    const dapResponses = diagnostics.filter((entry) => entry.event === "dap.response");
+
+    expect(dapRequests.map((entry) => ({
+      command: entry.details?.command,
+      requestSeq: entry.details?.requestSeq,
+      phase: entry.details?.phase,
+      pendingCount: entry.details?.pendingCount,
+    }))).toEqual([
+      { command: "threads", requestSeq: 101, phase: "running", pendingCount: 1 },
+      { command: "stackTrace", requestSeq: 102, phase: "running", pendingCount: 2 },
+      { command: "setBreakpoints", requestSeq: 103, phase: "running", pendingCount: 3 },
+      { command: "evaluate", requestSeq: 104, phase: "running", pendingCount: 4 },
+    ]);
+
+    expect(dapResponses.map((entry) => ({
+      command: entry.details?.command,
+      requestSeq: entry.details?.requestSeq,
+      success: entry.details?.success,
+      pendingCount: entry.details?.pendingCount,
+      hasElapsed: typeof entry.details?.requestElapsedMs === "number",
+    }))).toEqual([
+      { command: "threads", requestSeq: 101, success: true, pendingCount: 3, hasElapsed: true },
+      { command: "stackTrace", requestSeq: 102, success: false, pendingCount: 2, hasElapsed: true },
+      { command: "setBreakpoints", requestSeq: 103, success: true, pendingCount: 1, hasElapsed: true },
+      { command: "evaluate", requestSeq: 104, success: false, pendingCount: 0, hasElapsed: true },
+    ]);
+
+    const serialized = JSON.stringify(diagnostics);
+    expect(serialized).not.toContain("SecretPatch.cs");
+    expect(serialized).not.toContain("super-secret-token");
+    expect(serialized).not.toContain("secretPassword");
+    expect(serialized).not.toContain("hunter2");
+    expect(serialized).not.toContain("secret-session-for-dap-trace");
+
+    await runtime.dispose();
+  });
+
+  it("unblocks an in-flight DAP request immediately with NOT_ATTACHED when the session terminates", async () => {
+    const active = session("hang-until-terminated");
+    active.customRequest.mockImplementation(
+      () => new Promise<unknown>(() => undefined),
+    );
+    const setup = harness();
+    const runtime = await activateWithDependencies(setup.context, setup.boundary);
+    const bridge = setup.bridge();
+
+    const tracker = await setup.listeners.tracker!.createDebugAdapterTracker(
+      active as unknown as vscode.DebugSession,
+    );
+    tracker!.onDidSendMessage?.({
+      type: "response",
+      command: "attach",
+      success: true,
+    });
+    tracker!.onDidSendMessage?.({
+      type: "event",
+      event: "stopped",
+      body: { reason: "breakpoint", threadId: 7 },
+    });
+
+    const pendingThreads = request(bridge, "unity_debug_threads", {});
+    await Promise.resolve();
+    await Promise.resolve();
+
+    tracker!.onDidSendMessage?.({
+      type: "event",
+      event: "terminated",
+      body: {},
+    });
+
+    await expect(pendingThreads).rejects.toMatchObject({
+      code: "NOT_ATTACHED",
+    });
+
+    await runtime.dispose();
   });
 });

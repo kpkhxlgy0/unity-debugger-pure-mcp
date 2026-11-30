@@ -11,6 +11,8 @@ import {
 import {
   bridgeUnavailableError,
   cancelledError,
+  stopDebuggingCancelledError,
+  uncertainMutationCancelledError,
   type StructuredToolError,
 } from "../../src/tools/errors.js";
 import {
@@ -19,6 +21,14 @@ import {
 } from "../../src/bridge/framing.js";
 
 const HELLO_ACK_TIMEOUT_MS = 5_000;
+const MUTATION_TOOLS_UNCERTAIN_ON_POST_SEND_CANCEL = new Set<ToolName>([
+  "unity_debug_pause",
+  "unity_debug_continue",
+  "unity_debug_step",
+  "unity_debug_evaluate_safe",
+  "unity_debug_evaluate_explicit",
+  "unity_debug_set_exception_breakpoints",
+]);
 
 interface PendingCall {
   readonly resolve: (result: unknown) => void;
@@ -92,7 +102,9 @@ export class BridgeClient {
         if (pending.sent) {
           this.#sendCancel(id);
         }
-        pending.reject(new BridgeCallError(cancelledError()));
+        pending.reject(
+          new BridgeCallError(cancellationErrorForTool(name, input, pending.sent)),
+        );
       };
       const removeAbortListener = (): void => {
         signal?.removeEventListener("abort", onAbort);
@@ -259,4 +271,26 @@ function validateDescriptor(descriptor: BridgeDescriptor): void {
   ) {
     throw new BridgeCallError(bridgeUnavailableError());
   }
+}
+
+function cancellationErrorForTool(
+  name: ToolName,
+  input: unknown,
+  sent: boolean,
+): StructuredToolError {
+  if (!sent) {
+    return cancelledError();
+  }
+  if (MUTATION_TOOLS_UNCERTAIN_ON_POST_SEND_CANCEL.has(name)) {
+    return uncertainMutationCancelledError();
+  }
+  if (
+    name === "unity_debug_disconnect" &&
+    typeof input === "object" &&
+    input !== null &&
+    (input as { readonly terminateSession?: unknown }).terminateSession === true
+  ) {
+    return stopDebuggingCancelledError();
+  }
+  return cancelledError();
 }
