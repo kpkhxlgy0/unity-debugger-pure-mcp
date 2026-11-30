@@ -82,6 +82,16 @@ export function dapFailureError(): StructuredToolError {
   };
 }
 
+export function stepThreadUnavailableError(): StructuredToolError {
+  return Object.freeze({
+    code: "DAP_FAILURE",
+    message: "Cannot step because the stopped thread is no longer available.",
+    retryable: false,
+    currentState: "stopped",
+    action: "Inspect debugger status and threads, or continue execution instead of stepping.",
+  });
+}
+
 export function resultTooLargeError(): StructuredToolError {
   return {
     code: "RESULT_TOO_LARGE",
@@ -272,10 +282,42 @@ export function configurationStartInProgressError(): StructuredToolError {
   });
 }
 
-export function sessionTrackingTimeoutError(): StructuredToolError {
+export function unverifiedExistingSessionError(): StructuredToolError {
+  return Object.freeze({
+    code: "AMBIGUOUS_TARGET",
+    message: "A Unity debugger session for this configuration already exists, but its target endpoint cannot be verified.",
+    retryable: false,
+    currentState: "existing_session",
+    action: "List debugger sessions and select the existing session explicitly, or stop it before starting again.",
+  });
+}
+
+export type SessionTrackingTimeoutReason = "no_session" | "starting" | "mismatch";
+
+export function sessionTrackingTimeoutError(
+  reason: SessionTrackingTimeoutReason = "no_session",
+): StructuredToolError {
+  if (reason === "starting") {
+    return Object.freeze({
+      code: "TIMEOUT",
+      message: "The debug configuration started a tracked session, but it did not finish attaching before the timeout.",
+      retryable: true,
+      currentState: "starting",
+      action: "Check the Debug Console and debugger status, then retry or select the session explicitly.",
+    });
+  }
+  if (reason === "mismatch") {
+    return Object.freeze({
+      code: "TIMEOUT",
+      message: "The debug configuration started, but no new tracked session matched the requested configuration before the timeout.",
+      retryable: true,
+      currentState: "unknown",
+      action: "Check the Debug Console and debugger status, then retry or select the session explicitly.",
+    });
+  }
   return Object.freeze({
     code: "TIMEOUT",
-    message: "The debug configuration started, but no tracked session was registered before the timeout.",
+    message: "The debug configuration started, but no matching tracked session was registered before the timeout.",
     retryable: true,
     currentState: "unknown",
     action: "Check the Debug Console and debugger status, then retry or select the session explicitly.",

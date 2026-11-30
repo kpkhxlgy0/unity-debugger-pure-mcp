@@ -718,6 +718,7 @@ describe("launch configuration tools", () => {
           type: "unity-debugger-pure",
           name: configurationName,
           request: "attach",
+          endPoint: otherEndpoint,
           secretToken: "SUPER_SECRET_TOKEN",
         },
       }));
@@ -726,7 +727,10 @@ describe("launch configuration tools", () => {
 
     await expect(dispatcher.call("unity_debug_start_configuration", {
       name: configurationName,
-    }, "client-1")).rejects.toMatchObject({ code: "TIMEOUT" });
+    }, "client-1")).rejects.toMatchObject({
+      code: "TIMEOUT",
+      message: expect.stringContaining("matched the requested configuration"),
+    });
 
     expect(events.map((entry) => entry.event)).toEqual([
       "start_configuration.begin",
@@ -749,14 +753,14 @@ describe("launch configuration tools", () => {
     expect(events[2]?.details).toMatchObject({
       tracked: true,
       knownBeforeStart: false,
-      mismatch: "endpoint_missing",
+      mismatch: "endpoint_mismatch",
       sessionNameMatches: true,
       hasWorkspaceFolder: true,
       hasConfiguration: true,
       configHasType: true,
       configHasName: true,
       configHasRequest: true,
-      configHasEndPoint: false,
+      configHasEndPoint: true,
     });
     expect(events[3]?.details).toMatchObject({
       timeoutMs: 25,
@@ -765,8 +769,8 @@ describe("launch configuration tools", () => {
     });
     expect(events[4]?.details).toMatchObject({
       tracked: true,
-      mismatch: "endpoint_missing",
-      configHasEndPoint: false,
+      mismatch: "endpoint_mismatch",
+      configHasEndPoint: true,
     });
 
     const formatted = events.map((entry) =>
@@ -774,8 +778,477 @@ describe("launch configuration tools", () => {
     ).join("\n");
     expect(formatted).not.toContain(rawId);
     expect(formatted).not.toContain(endpoint);
+    expect(formatted).not.toContain(otherEndpoint);
     expect(formatted).not.toContain("SUPER_SECRET_TOKEN");
     expect(formatted).not.toContain(firstRoot);
+  });
+
+  it("matches a newly started running session when DebugSession.configuration omits endPoint", async () => {
+    const events: Array<{ event: string; details?: DiagnosticFields }> = [];
+    const { dispatcher, launchFiles, sessions, states, startDebugging } = harness({
+      roots: [firstRoot],
+      sessionTrackTimeoutMs: 200,
+      onDiagnostic: (event, details) => events.push({ event, details }),
+    });
+    launchFiles.set(firstRoot, endpointLaunch());
+
+    const startedSession = debugSession({
+      id: "new-no-endpoint-running",
+      name: configurationName,
+      configuration: {
+        type: "unity-debugger-pure",
+        name: configurationName,
+        request: "attach",
+      },
+    });
+    let expectedRef = "";
+    startDebugging.mockImplementationOnce(async () => {
+      expectedRef = sessions.register(startedSession, true)!.sessionRef;
+      states.set(startedSession.id, state("starting"));
+      dispatcher.onSessionStateChanged(expectedRef);
+      queueMicrotask(() => {
+        states.set(startedSession.id, state("running"));
+        dispatcher.onSessionStateChanged(expectedRef);
+      });
+      return true;
+    });
+
+    const startedResult = await dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-1");
+    expect(startedResult).toMatchObject({
+      reused: false,
+      state: "running",
+      session: { sessionRef: expectedRef, tracked: true },
+    });
+    expect(events.some((entry) =>
+      entry.event === "start_configuration.matched" &&
+      entry.details?.sessionRef === expectedRef &&
+      entry.details?.matchMode === "new_session_without_endpoint"
+    )).toBe(true);
+  });
+
+  it("does not treat a newly started starting session with omitted endPoint as attached", async () => {
+    const { dispatcher, launchFiles, sessions, states, startDebugging } = harness({
+      roots: [firstRoot],
+      sessionTrackTimeoutMs: 30,
+    });
+    launchFiles.set(firstRoot, endpointLaunch());
+    const stuckSession = debugSession({
+      id: "stuck-no-endpoint-starting",
+      name: configurationName,
+      configuration: {
+        type: "unity-debugger-pure",
+        name: configurationName,
+        request: "attach",
+      },
+    });
+    startDebugging.mockImplementationOnce(async () => {
+      const selection = sessions.register(stuckSession, true)!;
+      states.set(stuckSession.id, state("starting"));
+      dispatcher.onSessionStateChanged(selection.sessionRef);
+      return true;
+    });
+
+    await expect(dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-1")).rejects.toMatchObject({
+      code: "TIMEOUT",
+      currentState: "starting",
+      message: expect.stringContaining("did not finish attaching"),
+    });
+  });
+
+  it("rejects newly started sessions when workspace, name, type, or request mismatches even if endPoint is omitted", async () => {
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly expectedMismatch: string;
+      readonly sessionFactory: () => vscode.DebugSession;
+    }> = [
+      {
+        label: "workspace",
+        expectedMismatch: "workspace_root_mismatch",
+        sessionFactory: () => debugSession({
+          id: "mismatch-workspace",
+          name: configurationName,
+          workspaceRoot: secondRoot,
+          configuration: {
+            type: "unity-debugger-pure",
+            name: configurationName,
+            request: "attach",
+          },
+        }),
+      },
+      {
+        label: "name",
+        expectedMismatch: "name_mismatch",
+        sessionFactory: () => debugSession({
+          id: "mismatch-name",
+          name: "Other Config",
+          configuration: {
+            type: "unity-debugger-pure",
+            name: "Other Config",
+            request: "attach",
+          },
+        }),
+      },
+      {
+        label: "type",
+        expectedMismatch: "type_mismatch",
+        sessionFactory: () => debugSession({
+          id: "mismatch-type",
+          name: configurationName,
+          configuration: {
+            type: "coreclr",
+            name: configurationName,
+            request: "attach",
+          },
+        }),
+      },
+      {
+        label: "request",
+        expectedMismatch: "request_mismatch",
+        sessionFactory: () => debugSession({
+          id: "mismatch-request",
+          name: configurationName,
+          configuration: {
+            type: "unity-debugger-pure",
+            name: configurationName,
+            request: "launch",
+          },
+        }),
+      },
+    ];
+
+    for (const testCase of cases) {
+      const events: Array<{ event: string; details?: DiagnosticFields }> = [];
+      const { dispatcher, launchFiles, states, startDebugging, track } = harness({
+        roots: [firstRoot, secondRoot],
+        sessionTrackTimeoutMs: 25,
+        onDiagnostic: (event, details) => events.push({ event, details }),
+      });
+      launchFiles.set(firstRoot, endpointLaunch());
+      startDebugging.mockImplementationOnce(async () => {
+        const session = testCase.sessionFactory();
+        const selection = track(session);
+        states.set(session.id, state("running"));
+        dispatcher.onSessionStateChanged(selection.sessionRef);
+        return true;
+      });
+
+      await expect(
+        dispatcher.call("unity_debug_start_configuration", {
+          name: configurationName,
+          workspaceRoot: firstRoot,
+        }, "client-1"),
+        testCase.label,
+      ).rejects.toMatchObject({
+        code: "TIMEOUT",
+        message: expect.stringContaining("matched the requested configuration"),
+      });
+      expect(events.some((entry) =>
+        entry.event === "start_configuration.timeout_candidate" &&
+        entry.details?.mismatch === testCase.expectedMismatch
+      ), testCase.label).toBe(true);
+    }
+  });
+
+  it("never mistakes a pre-existing session for a newly started configuration result", async () => {
+    const { dispatcher, launchFiles, states, startDebugging, track } = harness({
+      roots: [firstRoot],
+      sessionTrackTimeoutMs: 25,
+    });
+    launchFiles.set(firstRoot, launchDocument([
+      configuration({ name: configurationName }),
+    ]));
+    const existingSession = debugSession({
+      id: "pre-existing-no-endpoint",
+      name: configurationName,
+      configuration: {
+        type: "unity-debugger-pure",
+        name: configurationName,
+        request: "attach",
+      },
+    });
+    const existingSelection = track(existingSession);
+    states.set(existingSession.id, state("running"));
+    dispatcher.onSessionStateChanged(existingSelection.sessionRef);
+    startDebugging.mockResolvedValueOnce(true);
+
+    await expect(dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-1")).rejects.toMatchObject({
+      code: "TIMEOUT",
+      message: expect.stringContaining("no matching tracked session was registered"),
+    });
+    expect(startDebugging).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails closed when multiple newly started sessions match the configuration", async () => {
+    // Case A: two new running sessions with omitted endPoint.
+    {
+      const { dispatcher, launchFiles, states, startDebugging, track } = harness({
+        roots: [firstRoot],
+        sessionTrackTimeoutMs: 200,
+      });
+      launchFiles.set(firstRoot, endpointLaunch());
+      startDebugging.mockImplementationOnce(async () => {
+        const first = debugSession({
+          id: "dup-new-1",
+          name: configurationName,
+          configuration: {
+            type: "unity-debugger-pure",
+            name: configurationName,
+            request: "attach",
+          },
+        });
+        const second = debugSession({
+          id: "dup-new-2",
+          name: configurationName,
+          configuration: {
+            type: "unity-debugger-pure",
+            name: configurationName,
+            request: "attach",
+          },
+        });
+        const firstSel = track(first);
+        const secondSel = track(second);
+        states.set(first.id, state("running"));
+        states.set(second.id, state("running"));
+        dispatcher.onSessionStateChanged(firstSel.sessionRef);
+        dispatcher.onSessionStateChanged(secondSel.sessionRef);
+        return true;
+      });
+
+      await expect(dispatcher.call("unity_debug_start_configuration", {
+        name: configurationName,
+      }, "client-1")).rejects.toMatchObject({ code: "AMBIGUOUS_TARGET" });
+    }
+
+    // Case B: one new running session plus a concurrent new starting session.
+    {
+      const { dispatcher, launchFiles, sessions, states, startDebugging } = harness({
+        roots: [firstRoot],
+        sessionTrackTimeoutMs: 200,
+      });
+      launchFiles.set(firstRoot, endpointLaunch());
+      startDebugging.mockImplementationOnce(async () => {
+        const runningSession = debugSession({
+          id: "concurrent-running",
+          name: configurationName,
+          configuration: {
+            type: "unity-debugger-pure",
+            name: configurationName,
+            request: "attach",
+          },
+        });
+        const startingSession = debugSession({
+          id: "concurrent-starting",
+          name: configurationName,
+          configuration: {
+            type: "unity-debugger-pure",
+            name: configurationName,
+            request: "attach",
+          },
+        });
+        const runningRef = sessions.register(runningSession, true)!.sessionRef;
+        states.set(runningSession.id, state("running"));
+        const startingRef = sessions.register(startingSession, true)!.sessionRef;
+        states.set(startingSession.id, state("starting"));
+        dispatcher.onSessionStateChanged(runningRef);
+        dispatcher.onSessionStateChanged(startingRef);
+        return true;
+      });
+
+      await expect(dispatcher.call("unity_debug_start_configuration", {
+        name: configurationName,
+      }, "client-1")).rejects.toMatchObject({ code: "AMBIGUOUS_TARGET" });
+    }
+
+    // Case C: one new running tracked session plus a concurrent untracked matching session.
+    {
+      const { dispatcher, launchFiles, sessions, states, startDebugging } = harness({
+        roots: [firstRoot],
+        sessionTrackTimeoutMs: 200,
+      });
+      launchFiles.set(firstRoot, endpointLaunch());
+      startDebugging.mockImplementationOnce(async () => {
+        const trackedSession = debugSession({
+          id: "concurrent-tracked",
+          name: configurationName,
+          configuration: {
+            type: "unity-debugger-pure",
+            name: configurationName,
+            request: "attach",
+          },
+        });
+        const untrackedSession = debugSession({
+          id: "concurrent-untracked",
+          name: configurationName,
+          configuration: {
+            type: "unity-debugger-pure",
+            name: configurationName,
+            request: "attach",
+          },
+        });
+        const trackedRef = sessions.register(trackedSession, true)!.sessionRef;
+        states.set(trackedSession.id, state("running"));
+        sessions.register(untrackedSession, false);
+        dispatcher.onSessionStateChanged(trackedRef);
+        return true;
+      });
+
+      await expect(dispatcher.call("unity_debug_start_configuration", {
+        name: configurationName,
+      }, "client-1")).rejects.toMatchObject({ code: "AMBIGUOUS_TARGET" });
+    }
+  });
+
+  it("refuses blind reuse and duplicate start when an existing session lacks endPoint without MCP provenance", async () => {
+    const events: Array<{ event: string; details?: DiagnosticFields }> = [];
+    const { dispatcher, launchFiles, states, startDebugging, track } = harness({
+      roots: [firstRoot],
+      onDiagnostic: (event, details) => events.push({ event, details }),
+    });
+    launchFiles.set(firstRoot, endpointLaunch());
+    const existingSession = debugSession({
+      id: "external-f5-session-no-endpoint",
+      name: configurationName,
+      configuration: {
+        type: "unity-debugger-pure",
+        name: configurationName,
+        request: "attach",
+      },
+    });
+    const existing = track(existingSession);
+    states.set(existingSession.id, state("running"));
+    dispatcher.onSessionStateChanged(existing.sessionRef);
+
+    await expect(dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-1")).rejects.toMatchObject({
+      code: "AMBIGUOUS_TARGET",
+      retryable: false,
+      currentState: "existing_session",
+    });
+    expect(startDebugging).not.toHaveBeenCalled();
+    expect(events.some((entry) =>
+      entry.event === "start_configuration.unverified_existing" &&
+      entry.details?.unverifiedCount === 1
+    )).toBe(true);
+
+    // Explicit selection remains available for the user/caller.
+    await expect(dispatcher.call("unity_debug_select_session", {
+      sessionRef: existing.sessionRef,
+    }, "client-1")).resolves.toMatchObject({
+      session: { sessionRef: existing.sessionRef, tracked: true },
+      state: "running",
+    });
+  });
+
+  it("reuses an MCP-started session whose configuration omitted endPoint only while the requested endpoint matches", async () => {
+    const { dispatcher, launchFiles, sessions, states, startDebugging, track } = harness({
+      roots: [firstRoot],
+      sessionTrackTimeoutMs: 200,
+    });
+    launchFiles.set(firstRoot, endpointLaunch(configurationName, endpoint));
+
+    const firstSession = debugSession({
+      id: "mcp-started-no-endpoint-1",
+      name: configurationName,
+      configuration: {
+        type: "unity-debugger-pure",
+        name: configurationName,
+        request: "attach",
+      },
+    });
+    let firstRef = "";
+    startDebugging.mockImplementationOnce(async () => {
+      firstRef = track(firstSession).sessionRef;
+      states.set(firstSession.id, state("running"));
+      dispatcher.onSessionStateChanged(firstRef);
+      return true;
+    });
+
+    const firstResult = await dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-1");
+    expect(firstResult).toMatchObject({
+      reused: false,
+      state: "running",
+      session: { sessionRef: firstRef, tracked: true },
+    });
+    expect(startDebugging).toHaveBeenCalledTimes(1);
+
+    // Repeating start_configuration for the same endpoint reuses the MCP-started session
+    // instead of spawning a duplicate attach.
+    await expect(dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-2")).resolves.toMatchObject({
+      reused: true,
+      state: "running",
+      session: { sessionRef: firstRef, tracked: true },
+    });
+    expect(startDebugging).toHaveBeenCalledTimes(1);
+
+    // Changing launch.json to a different endpoint must NOT reuse the first session;
+    // provenance proves it targeted a different endpoint, so a new session is started cleanly.
+    launchFiles.set(firstRoot, endpointLaunch(configurationName, otherEndpoint));
+    const secondSession = debugSession({
+      id: "mcp-started-no-endpoint-2",
+      name: configurationName,
+      configuration: {
+        type: "unity-debugger-pure",
+        name: configurationName,
+        request: "attach",
+      },
+    });
+    let secondRef = "";
+    startDebugging.mockImplementationOnce(async () => {
+      secondRef = track(secondSession).sessionRef;
+      states.set(secondSession.id, state("running"));
+      dispatcher.onSessionStateChanged(secondRef);
+      return true;
+    });
+
+    const secondResult = await dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-2");
+    expect(secondResult).toMatchObject({
+      reused: false,
+      state: "running",
+      session: { sessionRef: secondRef, tracked: true },
+    });
+    expect(secondRef).not.toBe(firstRef);
+    expect(startDebugging).toHaveBeenCalledTimes(2);
+
+    // Cleaning up the sessions clears their provenance.
+    sessions.remove(firstSession);
+    dispatcher.onSessionStateChanged(firstRef);
+    sessions.remove(secondSession);
+    dispatcher.onSessionStateChanged(secondRef);
+
+    // A later externally started session without endPoint must still be rejected as unverified.
+    launchFiles.set(firstRoot, endpointLaunch(configurationName, endpoint));
+    const laterExternal = debugSession({
+      id: "later-external-no-endpoint",
+      name: configurationName,
+      configuration: {
+        type: "unity-debugger-pure",
+        name: configurationName,
+        request: "attach",
+      },
+    });
+    const laterSelection = track(laterExternal);
+    states.set(laterExternal.id, state("running"));
+    dispatcher.onSessionStateChanged(laterSelection.sessionRef);
+    await expect(dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-1")).rejects.toMatchObject({
+      code: "AMBIGUOUS_TARGET",
+      currentState: "existing_session",
+    });
+    expect(startDebugging).toHaveBeenCalledTimes(2);
   });
 
   it("distinguishes starting sessions from attached sessions without removing or duplicating them", async () => {

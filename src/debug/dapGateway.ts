@@ -50,6 +50,19 @@ export interface DapEvaluation {
   readonly variablesReference: number;
 }
 
+const THREAD_UNAVAILABLE_DAP_ERRORS = new WeakSet<object>();
+
+/**
+ * Returns true only when DapGateway caught an adapter rejection at the
+ * customRequest stage explicitly indicating the target thread is no longer
+ * available before execution control ran.
+ */
+export function isThreadUnavailableDapError(error: unknown): boolean {
+  return typeof error === "object" &&
+    error !== null &&
+    THREAD_UNAVAILABLE_DAP_ERRORS.has(error);
+}
+
 /** The only component which sends and validates raw Debug Adapter Protocol. */
 export class DapGateway {
   readonly #diagnostics: DiagnosticSink | undefined;
@@ -206,7 +219,11 @@ export class DapGateway {
           includeMessage: command !== "evaluate",
         }),
       });
-      throw Object.freeze(dapFailureError());
+      const failure = Object.freeze(dapFailureError());
+      if (isAdapterThreadUnavailableRejection(command, error)) {
+        THREAD_UNAVAILABLE_DAP_ERRORS.add(failure);
+      }
+      throw failure;
     }
 
     try {
@@ -398,4 +415,41 @@ function boundedExpression(value: unknown): string {
     throw new TypeError("invalid expression length");
   }
   return expression;
+}
+
+const CONTROL_THREAD_LOOKUP_COMMANDS = new Set([
+  "pause",
+  "continue",
+  "stepIn",
+  "next",
+  "stepOut",
+]);
+
+function isAdapterThreadUnavailableRejection(
+  command: string,
+  error: unknown,
+): boolean {
+  if (!CONTROL_THREAD_LOOKUP_COMMANDS.has(command)) {
+    return false;
+  }
+  const message = extractErrorMessage(error);
+  if (message === undefined) {
+    return false;
+  }
+  return /\bthread is no longer available\b/i.test(message);
+}
+
+function extractErrorMessage(error: unknown): string | undefined {
+  if (error instanceof Error && typeof error.message === "string") {
+    return error.message;
+  }
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "message" in error &&
+    typeof (error as { message?: unknown }).message === "string"
+  ) {
+    return (error as { message: string }).message;
+  }
+  return undefined;
 }

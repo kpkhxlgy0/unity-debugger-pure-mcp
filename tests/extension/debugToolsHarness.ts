@@ -3,6 +3,7 @@ import { vi } from "vitest";
 import type * as vscode from "vscode";
 
 import { SessionCommandQueue } from "../../src/debug/commandQueue.js";
+import type { DiagnosticSink } from "../../src/debug/diagnostics.js";
 import { EventBuffer } from "../../src/debug/eventBuffer.js";
 import { ReferenceStore } from "../../src/debug/referenceStore.js";
 import { SessionRegistry } from "../../src/debug/sessionRegistry.js";
@@ -85,6 +86,7 @@ interface HarnessOptions {
   readonly queue?: CountingQueue;
   readonly customRequest?: (command: string, body?: unknown) => PromiseLike<unknown>;
   readonly trusted?: boolean;
+  readonly diagnostics?: DiagnosticSink;
 }
 
 export function debugHarness(options: HarnessOptions = {}) {
@@ -126,6 +128,7 @@ export function debugHarness(options: HarnessOptions = {}) {
     stateForSession: (candidate) => states.get(candidate.id),
     references,
     eventsForSession: (sessionRef) => eventBuffers.get(sessionRef),
+    diagnostics: options.diagnostics,
   });
   return {
     dispatcher,

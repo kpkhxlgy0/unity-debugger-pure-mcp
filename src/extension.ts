@@ -272,6 +272,13 @@ export async function activateWithDependencies(
         appended = appendOrdinaryEvent(runtime.events, before, message);
       }
       const after = runtime.projector.snapshot();
+      logStoppedAndThreadEvent(
+        boundary.diagnostics,
+        runtime.sessionRef,
+        message,
+        before,
+        after,
+      );
       if (appended || stateChanged(before, after)) {
         dispatcher.onSessionStateChanged(runtime.sessionRef);
       }
@@ -828,6 +835,62 @@ function logFailedControlResponse(
     command: message.command,
     ...(detail === undefined ? {} : { detail }),
   });
+}
+
+function logStoppedAndThreadEvent(
+  diagnostics: DiagnosticSink | undefined,
+  sessionRef: string,
+  message: unknown,
+  before: DebugSessionState,
+  after: DebugSessionState,
+): void {
+  if (
+    diagnostics === undefined ||
+    !isRecord(message) ||
+    message.type !== "event" ||
+    typeof message.event !== "string" ||
+    !isRecord(message.body)
+  ) {
+    return;
+  }
+  const body = message.body;
+  if (message.event === "stopped") {
+    const reason = typeof body.reason === "string" && body.reason.length > 0
+      ? sanitizeDiagnosticText(body.reason)
+      : undefined;
+    const threadId = Number.isSafeInteger(body.threadId)
+      ? (body.threadId as number)
+      : undefined;
+    emitDiagnostic(diagnostics, "dap.stopped_event", {
+      sessionRef,
+      ...(reason === undefined ? {} : { reason }),
+      ...(threadId === undefined ? {} : { threadId }),
+      stopGeneration: after.stopGeneration,
+    });
+    return;
+  }
+  if (message.event === "thread") {
+    const reason = body.reason === "started" || body.reason === "exited"
+      ? body.reason
+      : undefined;
+    if (reason === undefined) {
+      return;
+    }
+    const threadId = Number.isSafeInteger(body.threadId)
+      ? (body.threadId as number)
+      : undefined;
+    const invalidatedStoppedThread =
+      before.phase === "stopped" &&
+      after.phase === "stopped" &&
+      before.threadId !== undefined &&
+      after.threadId === undefined;
+    emitDiagnostic(diagnostics, "dap.thread_event", {
+      sessionRef,
+      reason,
+      ...(threadId === undefined ? {} : { threadId }),
+      invalidatedStoppedThread,
+    });
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

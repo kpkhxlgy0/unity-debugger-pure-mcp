@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import type * as vscode from "vscode";
 
-import { DapGateway } from "../../src/debug/dapGateway.js";
+import {
+  DapGateway,
+  isThreadUnavailableDapError,
+} from "../../src/debug/dapGateway.js";
 
 function sessionWith(response: unknown): vscode.DebugSession {
   return {
@@ -125,6 +128,60 @@ describe("DapGateway", () => {
       await expect(new DapGateway().continue(sessionWith(invalid), 7))
         .rejects.toMatchObject({ code: "DAP_FAILURE" });
     }
+  });
+
+  it("classifies only adapter thread-unavailable rejections on control customRequest", async () => {
+    const unavailableSession = {
+      customRequest: vi.fn(async () => {
+        throw new Error("Thread is no longer available. Refresh the debug view.");
+      }),
+    } as unknown as vscode.DebugSession;
+    const generalErrorSession = {
+      customRequest: vi.fn(async () => {
+        throw new Error("Execution control request failed.");
+      }),
+    } as unknown as vscode.DebugSession;
+
+    let caughtUnavailable: unknown;
+    try {
+      await new DapGateway().continue(unavailableSession, 7);
+    } catch (error) {
+      caughtUnavailable = error;
+    }
+    expect(caughtUnavailable).toMatchObject({ code: "DAP_FAILURE" });
+    expect(Object.keys(caughtUnavailable as Record<string, unknown>).sort()).toEqual([
+      "action",
+      "code",
+      "currentState",
+      "message",
+      "retryable",
+    ]);
+    expect(isThreadUnavailableDapError(caughtUnavailable)).toBe(true);
+
+    let caughtGeneral: unknown;
+    try {
+      await new DapGateway().continue(generalErrorSession, 7);
+    } catch (error) {
+      caughtGeneral = error;
+    }
+    expect(caughtGeneral).toMatchObject({ code: "DAP_FAILURE" });
+    expect(isThreadUnavailableDapError(caughtGeneral)).toBe(false);
+
+    let caughtParse: unknown;
+    try {
+      await new DapGateway().continue(sessionWith("malformed"), 7);
+    } catch (error) {
+      caughtParse = error;
+    }
+    expect(isThreadUnavailableDapError(caughtParse)).toBe(false);
+
+    let caughtEval: unknown;
+    try {
+      await new DapGateway().evaluateSafe(unavailableSession, 4, "x");
+    } catch (error) {
+      caughtEval = error;
+    }
+    expect(isThreadUnavailableDapError(caughtEval)).toBe(false);
   });
 
   it("records sanitized diagnostics for DAP failures without exposing private paths or expressions", async () => {

@@ -9,6 +9,7 @@ import type {
 import type { SessionCommandQueue } from "../debug/commandQueue.js";
 import {
   DapGateway,
+  isThreadUnavailableDapError,
   type DapEvaluation,
   type DapScope,
   type DapStackFrame,
@@ -62,8 +63,11 @@ import {
   sessionWorkspaceNotAllowedError,
   sideEffectsNotAllowedError,
   staleReferenceError,
+  stepThreadUnavailableError,
   targetWorkspaceNotAllowedError,
+  unverifiedExistingSessionError,
   workspaceUntrustedError,
+  type SessionTrackingTimeoutReason,
 } from "./errors.js";
 import {
   ADD_BREAKPOINT_INPUT_SCHEMA,
@@ -209,6 +213,21 @@ export interface NotAttachedStatus {
   readonly eventSequence: 0;
 }
 
+interface StartedConfigurationProvenance {
+  readonly workspaceRootKey: string;
+  readonly name: string;
+  readonly request: UnityLaunchConfiguration["request"];
+  readonly explicitEndPoint: boolean;
+  readonly endPoint?: string;
+}
+
+type EndpointMatchPolicy = "ignore" | "require_exact" | "allow_missing";
+
+interface MatchedStartedSession {
+  readonly selection: SessionSelection;
+  readonly matchMode: "exact" | "new_session_without_endpoint" | "no_explicit_endpoint";
+}
+
 export class ToolDispatcher {
   readonly #dependency: ToolDependency;
   readonly #sessions: SessionRegistry;
@@ -230,6 +249,10 @@ export class ToolDispatcher {
   readonly #sessionWaiters = new Set<() => void>();
   readonly #sessionWaitCancels = new Set<() => void>();
   readonly #inFlightConfigStarts = new Map<string, Promise<boolean>>();
+  readonly #startedConfigurationBySessionRef = new Map<
+    string,
+    StartedConfigurationProvenance
+  >();
   readonly #observedStates = new Map<string, ObservedSessionState>();
   readonly #controlTransitions = new Map<string, ControlTransition>();
 
@@ -932,6 +955,11 @@ export class ToolDispatcher {
       const state = this.#currentState(session);
       this.#syncState(selection.sessionRef, state);
       this.#assertControlPhase(selection.sessionRef, state, "running");
+      emitDiagnostic(this.#diagnostics, "control.thread_lookup", {
+        sessionRef: selection.sessionRef,
+        command: "pause",
+        reason: "pause_initial",
+      });
       const threads = await this.#dap.threads(session);
       this.#assertRequestAuthorized(clientId, client, signal);
       this.#recheckControlState(selection.sessionRef, session, state, "running");
@@ -939,13 +967,20 @@ export class ToolDispatcher {
       if (thread === undefined) {
         throw new Error("Debugger did not return a pausable thread.");
       }
-      const transition = this.#beginControlTransition(selection.sessionRef, state);
-      try {
-        await this.#dap.pause(session, thread.id);
-      } catch (error) {
-        this.#clearFailedTransition(selection.sessionRef, transition);
-        throw error;
-      }
+      await this.#runSessionControlWithThreadRetry({
+        sessionRef: selection.sessionRef,
+        session,
+        state,
+        expectedPhase: "running",
+        command: "pause",
+        threadId: thread.id,
+        threadSource: "threads",
+        invalidateReferences: false,
+        clientId,
+        client,
+        signal,
+        send: (targetThreadId) => this.#dap.pause(session, targetThreadId),
+      });
       this.#assertRequestAuthorized(clientId, client, signal);
       const completion = this.#completeControl(
         selection.sessionRef,
@@ -975,33 +1010,89 @@ export class ToolDispatcher {
       const state = this.#currentState(session);
       this.#syncState(selection.sessionRef, state);
       this.#assertControlPhase(selection.sessionRef, state, "stopped");
+      const dapCommand = operation === "continue"
+        ? "continue"
+        : operation === "in"
+        ? "stepIn"
+        : operation === "over"
+        ? "next"
+        : "stepOut";
       let threadId = validPositiveHandle(state.threadId) ? state.threadId : undefined;
-      if (threadId === undefined) {
-        const threads = await this.#dap.threads(session);
+      let threadSource: "state" | "threads_fallback" = "state";
+      if (operation !== "continue") {
+        // Stepping is tied to the stopped thread's execution context; fail closed
+        // instead of guessing an arbitrary thread when the stopped thread is unavailable.
+        if (threadId === undefined) {
+          emitDiagnostic(this.#diagnostics, "control.step_rejected", {
+            sessionRef: selection.sessionRef,
+            command: dapCommand,
+            reason: "stopped_thread_unavailable",
+          });
+          throw stepThreadUnavailableError();
+        }
         this.#assertRequestAuthorized(clientId, client, signal);
         this.#recheckControlState(selection.sessionRef, session, state, "stopped");
-        threadId = threads[0]?.id;
-      }
-      if (threadId === undefined) {
-        throw new Error("Debugger did not return a resumable thread.");
-      }
-      this.#assertRequestAuthorized(clientId, client, signal);
-      this.#recheckControlState(selection.sessionRef, session, state, "stopped");
-      const transition = this.#beginControlTransition(selection.sessionRef, state);
-      this.#references.invalidate(selection.sessionRef);
-      try {
-        if (operation === "continue") {
-          await this.#dap.continue(session, threadId);
-        } else if (operation === "in") {
-          await this.#dap.stepIn(session, threadId);
-        } else if (operation === "over") {
-          await this.#dap.next(session, threadId);
-        } else {
-          await this.#dap.stepOut(session, threadId);
+        emitDiagnostic(this.#diagnostics, "control.request", {
+          sessionRef: selection.sessionRef,
+          command: dapCommand,
+          threadId,
+          threadSource,
+          retry: false,
+        });
+        const transition = this.#beginControlTransition(selection.sessionRef, state);
+        this.#references.invalidate(selection.sessionRef);
+        try {
+          if (operation === "in") {
+            await this.#dap.stepIn(session, threadId);
+          } else if (operation === "over") {
+            await this.#dap.next(session, threadId);
+          } else {
+            await this.#dap.stepOut(session, threadId);
+          }
+        } catch (error) {
+          this.#clearFailedTransition(selection.sessionRef, transition);
+          if (isThreadUnavailableDapError(error)) {
+            emitDiagnostic(this.#diagnostics, "control.step_rejected", {
+              sessionRef: selection.sessionRef,
+              command: dapCommand,
+              reason: "adapter_thread_unavailable",
+              threadId,
+            });
+          }
+          throw error;
         }
-      } catch (error) {
-        this.#clearFailedTransition(selection.sessionRef, transition);
-        throw error;
+      } else {
+        if (threadId === undefined) {
+          emitDiagnostic(this.#diagnostics, "control.thread_lookup", {
+            sessionRef: selection.sessionRef,
+            command: "continue",
+            reason: "state_thread_missing",
+          });
+          const threads = await this.#dap.threads(session);
+          this.#assertRequestAuthorized(clientId, client, signal);
+          this.#recheckControlState(selection.sessionRef, session, state, "stopped");
+          threadId = threads[0]?.id;
+          threadSource = "threads_fallback";
+        }
+        if (threadId === undefined) {
+          throw new Error("Debugger did not return a resumable thread.");
+        }
+        this.#assertRequestAuthorized(clientId, client, signal);
+        this.#recheckControlState(selection.sessionRef, session, state, "stopped");
+        await this.#runSessionControlWithThreadRetry({
+          sessionRef: selection.sessionRef,
+          session,
+          state,
+          expectedPhase: "stopped",
+          command: "continue",
+          threadId,
+          threadSource,
+          invalidateReferences: true,
+          clientId,
+          client,
+          signal,
+          send: (targetThreadId) => this.#dap.continue(session, targetThreadId),
+        });
       }
       this.#assertRequestAuthorized(clientId, client, signal);
       const completion = this.#completeControl(
@@ -1017,6 +1108,124 @@ export class ToolDispatcher {
       }
       return Object.freeze(result);
     });
+  }
+
+  async #runSessionControlWithThreadRetry(options: Readonly<{
+    sessionRef: string;
+    session: vscode.DebugSession;
+    state: DebugSessionState;
+    expectedPhase: "running" | "stopped";
+    command: "pause" | "continue";
+    threadId: number;
+    threadSource: "state" | "threads" | "threads_fallback";
+    invalidateReferences: boolean;
+    clientId: string;
+    client: ClientState;
+    signal?: AbortSignal;
+    send: (targetThreadId: number) => Promise<void>;
+  }>): Promise<void> {
+    emitDiagnostic(this.#diagnostics, "control.request", {
+      sessionRef: options.sessionRef,
+      command: options.command,
+      threadId: options.threadId,
+      threadSource: options.threadSource,
+      retry: false,
+    });
+    const transition = this.#beginControlTransition(options.sessionRef, options.state);
+    if (options.invalidateReferences) {
+      this.#references.invalidate(options.sessionRef);
+    }
+    try {
+      await options.send(options.threadId);
+      return;
+    } catch (error) {
+      this.#clearFailedTransition(options.sessionRef, transition);
+      if (!isThreadUnavailableDapError(error)) {
+        throw error;
+      }
+      // The adapter rejected the threadId before executing pause/continue.
+      // Revalidate authorization, cancellation, session identity, phase, and
+      // stopGeneration before and after refreshing the thread list, then retry at most once.
+      this.#assertRequestAuthorized(options.clientId, options.client, options.signal);
+      this.#recheckControlState(
+        options.sessionRef,
+        options.session,
+        options.state,
+        options.expectedPhase,
+      );
+      emitDiagnostic(this.#diagnostics, "control.thread_lookup", {
+        sessionRef: options.sessionRef,
+        command: options.command,
+        reason: "thread_unavailable_retry",
+        previousThreadId: options.threadId,
+      });
+      let refreshedThreads: readonly DapThread[];
+      try {
+        refreshedThreads = await this.#dap.threads(options.session);
+      } catch (refreshError) {
+        emitDiagnostic(this.#diagnostics, "control.retry", {
+          sessionRef: options.sessionRef,
+          command: options.command,
+          previousThreadId: options.threadId,
+          outcome: "refresh_failed",
+        });
+        throw refreshError;
+      }
+      this.#assertRequestAuthorized(options.clientId, options.client, options.signal);
+      this.#recheckControlState(
+        options.sessionRef,
+        options.session,
+        options.state,
+        options.expectedPhase,
+      );
+      const retryThread =
+        refreshedThreads.find((candidate) => candidate.id !== options.threadId) ??
+        refreshedThreads[0];
+      if (retryThread === undefined) {
+        emitDiagnostic(this.#diagnostics, "control.retry", {
+          sessionRef: options.sessionRef,
+          command: options.command,
+          previousThreadId: options.threadId,
+          outcome: "skipped_no_thread",
+        });
+        throw error;
+      }
+      emitDiagnostic(this.#diagnostics, "control.request", {
+        sessionRef: options.sessionRef,
+        command: options.command,
+        threadId: retryThread.id,
+        threadSource: "threads_retry",
+        retry: true,
+        previousThreadId: options.threadId,
+      });
+      const retryTransition = this.#beginControlTransition(
+        options.sessionRef,
+        options.state,
+      );
+      if (options.invalidateReferences) {
+        this.#references.invalidate(options.sessionRef);
+      }
+      try {
+        await options.send(retryThread.id);
+      } catch (retryError) {
+        this.#clearFailedTransition(options.sessionRef, retryTransition);
+        emitDiagnostic(this.#diagnostics, "control.retry", {
+          sessionRef: options.sessionRef,
+          command: options.command,
+          previousThreadId: options.threadId,
+          retryThreadId: retryThread.id,
+          outcome: "failed",
+        });
+        throw retryError;
+      }
+      emitDiagnostic(this.#diagnostics, "control.retry", {
+        sessionRef: options.sessionRef,
+        command: options.command,
+        previousThreadId: options.threadId,
+        retryThreadId: retryThread.id,
+        outcome: "succeeded",
+      });
+    }
   }
 
   async #waitForEvent(
@@ -1194,6 +1403,7 @@ export class ToolDispatcher {
     this.#references.invalidate(sessionRef);
     this.#observedStates.delete(sessionRef);
     this.#controlTransitions.delete(sessionRef);
+    this.#startedConfigurationBySessionRef.delete(sessionRef);
   }
 
   #resultMetadata(
@@ -1561,6 +1771,16 @@ export class ToolDispatcher {
     const configuration = await this.#resolveLaunchConfiguration(input, signal);
     this.#assertRequestAuthorized(clientId, client, signal);
     const matching = this.#classifyMatchingSessions(configuration);
+    if (matching.unverifiedSameConfig.length > 0) {
+      emitDiagnostic(this.#diagnostics, "start_configuration.unverified_existing", {
+        unverifiedCount: matching.unverifiedSameConfig.length,
+        verifiedAttachedCount: matching.attached.length,
+        verifiedStartingCount: matching.starting.length,
+        request: configuration.request,
+        explicitEndPoint: configuration.explicitEndPoint,
+      });
+      throw unverifiedExistingSessionError();
+    }
     if (
       matching.attached.length > 1 ||
       matching.starting.length > 1 ||
@@ -1606,7 +1826,7 @@ export class ToolDispatcher {
       knownSessionCount: knownSessionRefs.size,
       timeoutMs: this.#sessionTrackTimeoutMs,
     });
-    let observed: Promise<SessionSelection> | undefined;
+    let observed: Promise<MatchedStartedSession> | undefined;
     let outcome = "error";
     try {
       // The timeout covers tracker registration and attach completion after
@@ -1630,9 +1850,11 @@ export class ToolDispatcher {
         throw configurationStartFailedError();
       }
       observed = this.#waitForStartedSession(configuration, knownSessionRefs, signal);
-      const selection = await observed;
+      const matched = await observed;
+      const selection = matched.selection;
       const status = this.#attachedStatus(selection);
       this.#assertRequestAuthorized(clientId, client, signal);
+      this.#recordStartedConfiguration(selection.sessionRef, configuration);
       this.#rememberSelection(client, selection.sessionRef);
       outcome = "matched";
       return Object.freeze({
@@ -1701,20 +1923,42 @@ export class ToolDispatcher {
     return matches[0]!;
   }
 
+  #recordStartedConfiguration(
+    sessionRef: string,
+    configuration: UnityLaunchConfiguration,
+  ): void {
+    this.#startedConfigurationBySessionRef.set(
+      sessionRef,
+      Object.freeze({
+        workspaceRootKey: canonicalPathKey(configuration.workspaceRoot),
+        name: configuration.name,
+        request: configuration.request,
+        explicitEndPoint: configuration.explicitEndPoint,
+        ...(configuration.endPoint === undefined
+          ? {}
+          : { endPoint: configuration.endPoint }),
+      }),
+    );
+  }
+
   #classifyMatchingSessions(
     configuration: UnityLaunchConfiguration,
   ): Readonly<{
     attached: readonly SessionSelection[];
     starting: readonly SessionSelection[];
+    unverifiedSameConfig: readonly SessionSelection[];
   }> {
     if (!configuration.explicitEndPoint || configuration.endPoint === undefined) {
       return Object.freeze({
         attached: Object.freeze([]),
         starting: Object.freeze([]),
+        unverifiedSameConfig: Object.freeze([]),
       });
     }
+    const workspaceRootKey = canonicalPathKey(configuration.workspaceRoot);
     const attached: SessionSelection[] = [];
     const starting: SessionSelection[] = [];
+    const unverifiedSameConfig: SessionSelection[] = [];
     for (const selection of this.#eligibleTrackedSessions()) {
       let session: vscode.DebugSession;
       try {
@@ -1722,19 +1966,55 @@ export class ToolDispatcher {
       } catch {
         continue;
       }
-      if (!sessionMatchesConfiguration(session, configuration, true)) {
+      const phase = this.#currentState(session).phase;
+      if (phase === "terminated") {
         continue;
       }
-      const phase = this.#currentState(session).phase;
-      if (isAttachedPhase(phase)) {
-        attached.push(selection);
-      } else if (phase === "starting") {
-        starting.push(selection);
+      const match = diagnoseConfigurationMatch(
+        session,
+        configuration,
+        "require_exact",
+      );
+      if (match === "matched") {
+        if (isAttachedPhase(phase)) {
+          attached.push(selection);
+        } else if (phase === "starting") {
+          starting.push(selection);
+        }
+        continue;
       }
+      if (match !== "endpoint_missing") {
+        continue;
+      }
+      // Unity Debugger Pure may omit endPoint from DebugSession.configuration.
+      // Reuse only when MCP started this exact session with the same explicit
+      // endpoint; never blindly reuse or duplicate an unverified session.
+      const provenance = this.#startedConfigurationBySessionRef.get(
+        selection.sessionRef,
+      );
+      if (
+        provenance !== undefined &&
+        provenance.explicitEndPoint &&
+        provenance.endPoint !== undefined &&
+        provenance.workspaceRootKey === workspaceRootKey &&
+        provenance.name === configuration.name &&
+        provenance.request === configuration.request
+      ) {
+        if (provenance.endPoint === configuration.endPoint) {
+          if (isAttachedPhase(phase)) {
+            attached.push(selection);
+          } else if (phase === "starting") {
+            starting.push(selection);
+          }
+        }
+        continue;
+      }
+      unverifiedSameConfig.push(selection);
     }
     return Object.freeze({
       attached: Object.freeze(attached),
       starting: Object.freeze(starting),
+      unverifiedSameConfig: Object.freeze(unverifiedSameConfig),
     });
   }
 
@@ -1742,11 +2022,11 @@ export class ToolDispatcher {
     configuration: UnityLaunchConfiguration,
     knownSessionRefs: ReadonlySet<string>,
     signal?: AbortSignal,
-  ): Promise<SessionSelection> {
+  ): Promise<MatchedStartedSession> {
     const waitStartedAt = this.#now();
     const reportedCandidates = new Set<string>();
     const observedStartingRefs = new Set<string>();
-    const promise = new Promise<SessionSelection>((resolve, reject) => {
+    const promise = new Promise<MatchedStartedSession>((resolve, reject) => {
       let settled = false;
       const finish = (settle: () => void): void => {
         if (settled) {
@@ -1769,18 +2049,19 @@ export class ToolDispatcher {
       };
       const evaluate = (): void => {
         try {
-          const selection = this.#matchStartedSession(
+          const matched = this.#matchStartedSession(
             configuration,
             knownSessionRefs,
             reportedCandidates,
             observedStartingRefs,
           );
-          if (selection !== undefined) {
+          if (matched !== undefined) {
             emitDiagnostic(this.#diagnostics, "start_configuration.matched", {
-              sessionRef: selection.sessionRef,
+              sessionRef: matched.selection.sessionRef,
               elapsedMs: Math.max(0, this.#now() - waitStartedAt),
+              matchMode: matched.matchMode,
             });
-            finish(() => resolve(selection));
+            finish(() => resolve(matched));
           }
         } catch (error) {
           finish(() => reject(error));
@@ -1788,12 +2069,12 @@ export class ToolDispatcher {
       };
       const timer = setTimeout(
         () => {
-          this.#logStartTimeoutDiagnostics(
+          const reason = this.#logStartTimeoutDiagnostics(
             configuration,
             knownSessionRefs,
             waitStartedAt,
           );
-          finish(() => reject(sessionTrackingTimeoutError()));
+          finish(() => reject(sessionTrackingTimeoutError(reason)));
         },
         this.#sessionTrackTimeoutMs,
       );
@@ -1815,9 +2096,13 @@ export class ToolDispatcher {
     knownSessionRefs: ReadonlySet<string>,
     reportedCandidates: Set<string>,
     observedStartingRefs: Set<string>,
-  ): SessionSelection | undefined {
-    const matches: SessionSelection[] = [];
+  ): MatchedStartedSession | undefined {
+    const endpointPolicy: EndpointMatchPolicy = configuration.explicitEndPoint
+      ? "allow_missing"
+      : "ignore";
+    const matches: MatchedStartedSession[] = [];
     let liveNewMatchingCount = 0;
+    let untrackedMatchingNewCount = 0;
     for (const selection of this.#sessions.list()) {
       if (knownSessionRefs.has(selection.sessionRef)) {
         continue;
@@ -1829,14 +2114,19 @@ export class ToolDispatcher {
         continue;
       }
       const phase = this.#currentState(session).phase;
-      let matchResult = selection.tracked
-        ? diagnoseConfigurationMatch(
-          session,
-          configuration,
-          configuration.explicitEndPoint,
-        )
-        : "not_tracked";
-      if (matchResult === "matched") {
+      const rawMatch = diagnoseConfigurationMatch(
+        session,
+        configuration,
+        endpointPolicy,
+      );
+      const configMatches = rawMatch === "matched" ||
+        rawMatch === "matched_without_endpoint";
+      let matchResult: string = selection.tracked ? rawMatch : "not_tracked";
+      if (!selection.tracked) {
+        if (configMatches && phase !== "terminated") {
+          untrackedMatchingNewCount += 1;
+        }
+      } else if (configMatches) {
         if (phase === "terminated") {
           matchResult = "session_terminated";
         } else if (phase === "starting" && configuration.request === "attach") {
@@ -1847,8 +2137,16 @@ export class ToolDispatcher {
           liveNewMatchingCount += 1;
         }
       }
-      if (matchResult === "matched") {
-        matches.push(selection);
+      if (
+        matchResult === "matched" ||
+        matchResult === "matched_without_endpoint"
+      ) {
+        const matchMode = !configuration.explicitEndPoint
+          ? "no_explicit_endpoint"
+          : matchResult === "matched_without_endpoint"
+          ? "new_session_without_endpoint"
+          : "exact";
+        matches.push(Object.freeze({ selection, matchMode }));
       } else {
         const key = `${selection.sessionRef}:${selection.tracked}:${phase}:${matchResult}`;
         if (!reportedCandidates.has(key)) {
@@ -1865,10 +2163,13 @@ export class ToolDispatcher {
         }
       }
     }
-    if (matches.length > 1) {
+    if (liveNewMatchingCount > 1) {
       throw ambiguousSessionError();
     }
     if (matches.length === 1) {
+      if (untrackedMatchingNewCount > 0) {
+        throw ambiguousSessionError();
+      }
       return matches[0];
     }
     if (observedStartingRefs.size > 0 && liveNewMatchingCount === 0) {
@@ -1884,7 +2185,10 @@ export class ToolDispatcher {
     configuration: UnityLaunchConfiguration,
     knownSessionRefs: ReadonlySet<string>,
     waitStartedAt: number,
-  ): void {
+  ): SessionTrackingTimeoutReason {
+    const endpointPolicy: EndpointMatchPolicy = configuration.explicitEndPoint
+      ? "allow_missing"
+      : "ignore";
     const live = this.#sessions.list();
     let newSessionCount = 0;
     for (const selection of live) {
@@ -1898,6 +2202,8 @@ export class ToolDispatcher {
       liveSessionCount: live.length,
       newSessionCount,
     });
+    let sawStartingMatch = false;
+    let sawNewTrackedSession = false;
     for (const selection of live) {
       let session: vscode.DebugSession;
       try {
@@ -1907,6 +2213,9 @@ export class ToolDispatcher {
       }
       const phase = this.#currentState(session).phase;
       const knownBeforeStart = knownSessionRefs.has(selection.sessionRef);
+      if (!knownBeforeStart && selection.tracked) {
+        sawNewTrackedSession = true;
+      }
       let matchResult = knownBeforeStart
         ? "known_before_start"
         : !selection.tracked
@@ -1914,13 +2223,17 @@ export class ToolDispatcher {
         : diagnoseConfigurationMatch(
           session,
           configuration,
-          configuration.explicitEndPoint,
+          endpointPolicy,
         );
-      if (matchResult === "matched") {
+      if (
+        matchResult === "matched" ||
+        matchResult === "matched_without_endpoint"
+      ) {
         if (phase === "terminated") {
           matchResult = "session_terminated";
         } else if (phase === "starting" && configuration.request === "attach") {
           matchResult = "session_starting";
+          sawStartingMatch = true;
         }
       }
       this.#emitCandidateDiagnostic(
@@ -1933,6 +2246,13 @@ export class ToolDispatcher {
         phase,
       );
     }
+    if (sawStartingMatch) {
+      return "starting";
+    }
+    if (sawNewTrackedSession) {
+      return "mismatch";
+    }
+    return "no_session";
   }
 
   #emitCandidateDiagnostic(
@@ -2341,22 +2661,10 @@ function publishedLaunchConfiguration(
   });
 }
 
-function sessionMatchesConfiguration(
-  session: vscode.DebugSession,
-  configuration: UnityLaunchConfiguration,
-  requireExplicitEndpoint: boolean,
-): boolean {
-  return diagnoseConfigurationMatch(
-    session,
-    configuration,
-    requireExplicitEndpoint,
-  ) === "matched";
-}
-
 function diagnoseConfigurationMatch(
   session: vscode.DebugSession,
   configuration: UnityLaunchConfiguration,
-  requireExplicitEndpoint: boolean,
+  endpointPolicy: EndpointMatchPolicy,
 ): string {
   const record = asRecord(session.configuration);
   if (record === undefined) {
@@ -2378,7 +2686,7 @@ function diagnoseConfigurationMatch(
   if (canonicalPathKey(folder) !== canonicalPathKey(configuration.workspaceRoot)) {
     return "workspace_root_mismatch";
   }
-  if (!requireExplicitEndpoint) {
+  if (endpointPolicy === "ignore") {
     return "matched";
   }
   if (configuration.endPoint === undefined) {
@@ -2386,7 +2694,9 @@ function diagnoseConfigurationMatch(
   }
   const sessionEndPoint = explicitEndpoint(record.endPoint);
   if (sessionEndPoint === undefined) {
-    return "endpoint_missing";
+    return endpointPolicy === "allow_missing"
+      ? "matched_without_endpoint"
+      : "endpoint_missing";
   }
   if (sessionEndPoint !== configuration.endPoint) {
     return "endpoint_mismatch";

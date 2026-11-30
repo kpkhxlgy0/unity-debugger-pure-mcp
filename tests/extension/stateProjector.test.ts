@@ -640,4 +640,65 @@ describe("StateProjector", () => {
       threadId: 7,
     });
   });
+
+  it("invalidates only state.threadId when the stopped thread exits without advancing generation or phase", () => {
+    const projector = new StateProjector();
+    projector.acceptAdapterMessage({
+      type: "event",
+      event: "stopped",
+      body: { reason: "pause", threadId: 7 },
+    });
+
+    // Starting any thread or exiting a different thread leaves stopped threadId intact.
+    expect(projector.acceptAdapterMessage({
+      type: "event",
+      event: "thread",
+      body: { reason: "started", threadId: 7 },
+    })).toBeUndefined();
+    expect(projector.acceptAdapterMessage({
+      type: "event",
+      event: "thread",
+      body: { reason: "exited", threadId: 99 },
+    })).toBeUndefined();
+    expect(projector.snapshot()).toEqual({
+      phase: "stopped",
+      stopGeneration: 1,
+      eventSequence: 1,
+      reason: "pause",
+      threadId: 7,
+    });
+
+    // Exiting the stopped thread clears threadId without treating it as a phase transition.
+    expect(projector.acceptAdapterMessage({
+      type: "event",
+      event: "thread",
+      body: { reason: "exited", threadId: 7 },
+    })).toBeUndefined();
+    const afterExit = projector.snapshot();
+    expect(afterExit).toEqual({
+      phase: "stopped",
+      stopGeneration: 1,
+      eventSequence: 1,
+      reason: "pause",
+    });
+    expect("threadId" in afterExit).toBe(false);
+
+    // Repeating exited or receiving exited while running/terminated is a no-op.
+    expect(projector.acceptAdapterMessage({
+      type: "event",
+      event: "thread",
+      body: { reason: "exited", threadId: 7 },
+    })).toBeUndefined();
+    projector.acceptAdapterMessage({ type: "event", event: "continued", body: {} });
+    expect(projector.acceptAdapterMessage({
+      type: "event",
+      event: "thread",
+      body: { reason: "exited", threadId: 7 },
+    })).toBeUndefined();
+    expect(projector.snapshot()).toEqual({
+      phase: "running",
+      stopGeneration: 2,
+      eventSequence: 2,
+    });
+  });
 });

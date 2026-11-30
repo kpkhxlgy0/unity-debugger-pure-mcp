@@ -175,6 +175,9 @@ export class StateProjector {
     switch (event) {
       case "stopped":
         return this.#acceptStopped(body);
+      case "thread":
+        this.#acceptThread(body);
+        return undefined;
       case "continued":
         if (this.#state.phase === "stopped" && validOptionalBody(body)) {
           return this.#transition(
@@ -275,6 +278,24 @@ export class StateProjector {
       reason,
       threadId as number | undefined,
     );
+  }
+
+  #acceptThread(body: unknown): void {
+    if (!isRecord(body) || body.reason !== "exited") {
+      return;
+    }
+    const threadId = body.threadId;
+    if (!Number.isSafeInteger(threadId)) {
+      return;
+    }
+    if (this.#state.phase === "stopped" && this.#state.threadId === threadId) {
+      this.#state = frozenState(
+        this.#state.phase,
+        this.#state.stopGeneration,
+        this.#state.eventSequence,
+        this.#state.reason,
+      );
+    }
   }
 
   #acceptOutput(body: unknown): ProjectedStateEvent | undefined {

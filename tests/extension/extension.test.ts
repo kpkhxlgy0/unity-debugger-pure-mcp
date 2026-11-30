@@ -786,8 +786,22 @@ describe("MCP companion extension composition", () => {
       "session.started",
       "session.tracker_registered",
       "dap.lifecycle_response",
+      "dap.stopped_event",
+      "control.thread_lookup",
+      "control.request",
       "adapter.control_response_failed",
     ]);
+    expect(diagnostics.find((entry) => entry.event === "dap.stopped_event")?.details).toMatchObject({
+      reason: "pause",
+      threadId: 7,
+      stopGeneration: 1,
+    });
+    expect(diagnostics.find((entry) => entry.event === "control.request")?.details).toMatchObject({
+      command: "pause",
+      threadId: 7,
+      threadSource: "threads",
+      retry: false,
+    });
     const controlFailure = diagnostics.find(
       (entry) => entry.event === "adapter.control_response_failed",
     );
@@ -797,6 +811,125 @@ describe("MCP companion extension composition", () => {
     });
     expect(JSON.stringify(diagnostics)).not.toContain("secret-raw-session-id");
     expect(JSON.stringify(diagnostics)).not.toContain("C:\\\\private");
+
+    await runtime.dispose();
+  });
+
+  it("invalidates exited stopped thread without breaking stopGeneration or references, fails step closed, and continues via fresh threads", async () => {
+    const diagnostics: Array<{ event: string; details?: Record<string, unknown> }> = [];
+    const active = session("stopped-thread-exit-session");
+    active.customRequest.mockImplementation(async (command: string, body?: unknown) => {
+      if (command === "threads") {
+        return {
+          threads: [
+            { id: 1, name: "Thread #1" },
+            { id: 2, name: "Thread #2" },
+          ],
+        };
+      }
+      if (command === "stackTrace") {
+        return {
+          stackFrames: [{ id: 101, name: "Update", line: 10, column: 1 }],
+          totalFrames: 1,
+        };
+      }
+      if (command === "continue") {
+        expect(body).toEqual({ threadId: 1 });
+        return { allThreadsContinued: true };
+      }
+      return {};
+    });
+    const setup = harness({
+      diagnostics: (event, details) => {
+        diagnostics.push({ event, details });
+      },
+    });
+    const runtime = await activateWithDependencies(setup.context, setup.boundary);
+    const bridge = setup.bridge();
+
+    setup.listeners.start?.(active as unknown as vscode.DebugSession);
+    const tracker = await setup.listeners.tracker!.createDebugAdapterTracker(
+      active as unknown as vscode.DebugSession,
+    );
+    expect(tracker).toBeDefined();
+    tracker!.onDidSendMessage?.({
+      type: "response",
+      request_seq: 1,
+      command: "attach",
+      success: true,
+    });
+    tracker!.onDidSendMessage?.({
+      type: "event",
+      event: "stopped",
+      body: { reason: "pause", threadId: 5 },
+    });
+
+    // Capture a valid threadRef at stopGeneration 1 before thread 5 exits.
+    const listedThreads = await request(bridge, "unity_debug_threads", {}) as {
+      stopGeneration: number;
+      threads: Array<{ threadRef: string; name: string }>;
+    };
+    expect(listedThreads.stopGeneration).toBe(1);
+
+    // Thread 5 exits while stopped; state.threadId is invalidated, but stopGeneration and refs stay valid.
+    tracker!.onDidSendMessage?.({
+      type: "event",
+      event: "thread",
+      body: { reason: "started", threadId: 7 },
+    });
+    tracker!.onDidSendMessage?.({
+      type: "event",
+      event: "thread",
+      body: { reason: "exited", threadId: 5 },
+    });
+
+    await expect(request(bridge, "unity_debug_status", {})).resolves.toMatchObject({
+      state: "stopped",
+      stopGeneration: 1,
+    });
+    await expect(request(bridge, "unity_debug_stack_trace", {
+      threadRef: listedThreads.threads[0]!.threadRef,
+    })).resolves.toMatchObject({
+      state: "stopped",
+      stopGeneration: 1,
+    });
+
+    // Step fails closed because the stopped thread (5) exited.
+    await expect(request(bridge, "unity_debug_step", { kind: "over" }))
+      .rejects.toMatchObject({
+        code: "DAP_FAILURE",
+        currentState: "stopped",
+        retryable: false,
+      });
+
+    // Continue falls back to fresh threads and uses live Thread #1.
+    await expect(request(bridge, "unity_debug_continue", {})).resolves.toMatchObject({
+      state: "running",
+      transitioning: true,
+    });
+
+    expect(diagnostics.some((entry) =>
+      entry.event === "dap.thread_event" &&
+      entry.details?.reason === "started" &&
+      entry.details?.threadId === 7 &&
+      entry.details?.invalidatedStoppedThread === false
+    )).toBe(true);
+    expect(diagnostics.some((entry) =>
+      entry.event === "dap.thread_event" &&
+      entry.details?.reason === "exited" &&
+      entry.details?.threadId === 5 &&
+      entry.details?.invalidatedStoppedThread === true
+    )).toBe(true);
+    expect(diagnostics.some((entry) =>
+      entry.event === "control.step_rejected" &&
+      entry.details?.reason === "stopped_thread_unavailable"
+    )).toBe(true);
+    expect(diagnostics.some((entry) =>
+      entry.event === "control.request" &&
+      entry.details?.command === "continue" &&
+      entry.details?.threadId === 1 &&
+      entry.details?.threadSource === "threads_fallback"
+    )).toBe(true);
 
     await runtime.dispose();
   });
