@@ -15,6 +15,12 @@ import {
   type DapThread,
   type DapVariable,
 } from "../debug/dapGateway.js";
+import {
+  emitDiagnostic,
+  sessionConfigurationSummary,
+  summarizeErrorForDiagnostics,
+  type DiagnosticSink,
+} from "../debug/diagnostics.js";
 import type {
   EventBuffer,
   NormalizedEventKind,
@@ -36,6 +42,7 @@ import {
   readWorkspaceLaunchText,
 } from "../debug/launchConfigurations.js";
 import {
+  STRUCTURED_TOOL_ERROR_SCHEMA,
   ambiguousConfigurationError,
   ambiguousSessionError,
   ambiguousTargetError,
@@ -183,6 +190,7 @@ export interface ToolDispatcherOptions {
   readonly eventsForSession?: (sessionRef: string) => EventBuffer | undefined;
   readonly launchConfigurations?: LaunchConfigurationSource;
   readonly sessionTrackTimeoutMs?: number;
+  readonly diagnostics?: DiagnosticSink;
   readonly now?: () => number;
 }
 
@@ -214,6 +222,7 @@ export class ToolDispatcher {
   readonly #eventsForSession: (sessionRef: string) => EventBuffer | undefined;
   readonly #launchConfigurations: LaunchConfigurationSource;
   readonly #sessionTrackTimeoutMs: number;
+  readonly #diagnostics: DiagnosticSink | undefined;
   readonly #now: () => number;
   readonly #clients = new Map<string, ClientState>();
   readonly #sessionWaiters = new Set<() => void>();
@@ -230,7 +239,8 @@ export class ToolDispatcher {
     this.#debug = options.debug;
     this.#stateForSession = options.stateForSession;
     this.#references = options.references ?? new ReferenceStore();
-    this.#dap = options.dap ?? new DapGateway();
+    this.#diagnostics = options.diagnostics;
+    this.#dap = options.dap ?? new DapGateway(options.diagnostics);
     this.#eventsForSession = options.eventsForSession ?? (() => undefined);
     this.#launchConfigurations = options.launchConfigurations ?? {
       read: readWorkspaceLaunchText,
@@ -390,6 +400,17 @@ export class ToolDispatcher {
           throw new Error("Tool implementation is not available.");
       }
     } catch (error) {
+      if (!isStructuredToolError(error)) {
+        emitDiagnostic(this.#diagnostics, "tool.dap_failure", {
+          tool: name,
+          ...summarizeErrorForDiagnostics(error, {
+            includeMessage:
+              name !== "unity_debug_evaluate_safe" &&
+              name !== "unity_debug_evaluate_explicit" &&
+              name !== "unity_debug_add_breakpoint",
+          }),
+        });
+      }
       throw sanitizedToolError(error);
     }
   }
@@ -628,7 +649,16 @@ export class ToolDispatcher {
       const current = this.#sessions.select(selection.sessionRef);
       const liveSession = this.#sessions.resolveDebugSession(current);
       this.#assertRequestAuthorized(clientId, client, signal);
-      await liveSession.customRequest("setExceptionBreakpoints", { filters });
+      try {
+        await liveSession.customRequest("setExceptionBreakpoints", { filters });
+      } catch (error) {
+        emitDiagnostic(this.#diagnostics, "dap.failure", {
+          command: "setExceptionBreakpoints",
+          stage: "custom_request",
+          ...summarizeErrorForDiagnostics(error),
+        });
+        throw sanitizedToolError(error);
+      }
     });
 
     return Object.freeze({
@@ -1523,15 +1553,36 @@ export class ToolDispatcher {
     const knownSessionRefs = new Set(
       this.#sessions.list().map((selection) => selection.sessionRef),
     );
+    const startIssuedAt = this.#now();
+    emitDiagnostic(this.#diagnostics, "start_configuration.begin", {
+      request: configuration.request,
+      explicitEndPoint: configuration.explicitEndPoint,
+      knownSessionCount: knownSessionRefs.size,
+      timeoutMs: this.#sessionTrackTimeoutMs,
+    });
     let observed: Promise<SessionSelection> | undefined;
     try {
       // The timeout covers tracker registration after VS Code accepts the
       // configuration. preLaunchTask and other launch actions stay inside
       // startDebugging and are not cut short by that timeout.
-      const started = await this.#invokeStartDebugging(
-        configuration.workspaceRoot,
-        configuration.name,
-      );
+      let started: boolean;
+      try {
+        started = await this.#invokeStartDebugging(
+          configuration.workspaceRoot,
+          configuration.name,
+        );
+      } catch (error) {
+        emitDiagnostic(this.#diagnostics, "start_configuration.start_error", {
+          elapsedMs: Math.max(0, this.#now() - startIssuedAt),
+          ...summarizeErrorForDiagnostics(error),
+        });
+        throw error;
+      }
+      emitDiagnostic(this.#diagnostics, "start_configuration.returned", {
+        started: started === true,
+        elapsedMs: Math.max(0, this.#now() - startIssuedAt),
+        liveSessionCount: this.#sessions.list().length,
+      });
       this.#assertRequestAuthorized(clientId, client, signal);
       if (started !== true) {
         throw configurationStartFailedError();
@@ -1624,6 +1675,8 @@ export class ToolDispatcher {
     knownSessionRefs: ReadonlySet<string>,
     signal?: AbortSignal,
   ): Promise<SessionSelection> {
+    const waitStartedAt = this.#now();
+    const reportedCandidates = new Set<string>();
     const promise = new Promise<SessionSelection>((resolve, reject) => {
       let settled = false;
       const finish = (settle: () => void): void => {
@@ -1641,8 +1694,16 @@ export class ToolDispatcher {
       const onAbort = (): void => cancel();
       const evaluate = (): void => {
         try {
-          const selection = this.#matchStartedSession(configuration, knownSessionRefs);
+          const selection = this.#matchStartedSession(
+            configuration,
+            knownSessionRefs,
+            reportedCandidates,
+          );
           if (selection !== undefined) {
+            emitDiagnostic(this.#diagnostics, "start_configuration.matched", {
+              sessionRef: selection.sessionRef,
+              elapsedMs: Math.max(0, this.#now() - waitStartedAt),
+            });
             finish(() => resolve(selection));
           }
         } catch (error) {
@@ -1650,7 +1711,14 @@ export class ToolDispatcher {
         }
       };
       const timer = setTimeout(
-        () => finish(() => reject(sessionTrackingTimeoutError())),
+        () => {
+          this.#logStartTimeoutDiagnostics(
+            configuration,
+            knownSessionRefs,
+            waitStartedAt,
+          );
+          finish(() => reject(sessionTrackingTimeoutError()));
+        },
         this.#sessionTrackTimeoutMs,
       );
       this.#sessionWaiters.add(evaluate);
@@ -1669,10 +1737,11 @@ export class ToolDispatcher {
   #matchStartedSession(
     configuration: UnityLaunchConfiguration,
     knownSessionRefs: ReadonlySet<string>,
+    reportedCandidates: Set<string>,
   ): SessionSelection | undefined {
     const matches: SessionSelection[] = [];
     for (const selection of this.#sessions.list()) {
-      if (!selection.tracked || knownSessionRefs.has(selection.sessionRef)) {
+      if (knownSessionRefs.has(selection.sessionRef)) {
         continue;
       }
       let session: vscode.DebugSession;
@@ -1681,18 +1750,98 @@ export class ToolDispatcher {
       } catch {
         continue;
       }
-      if (sessionMatchesConfiguration(
-        session,
-        configuration,
-        configuration.explicitEndPoint,
-      )) {
+      const matchResult = selection.tracked
+        ? diagnoseConfigurationMatch(
+          session,
+          configuration,
+          configuration.explicitEndPoint,
+        )
+        : "not_tracked";
+      if (matchResult === "matched") {
         matches.push(selection);
+      } else {
+        const key = `${selection.sessionRef}:${selection.tracked}:${matchResult}`;
+        if (!reportedCandidates.has(key)) {
+          reportedCandidates.add(key);
+          this.#emitCandidateDiagnostic(
+            "start_configuration.candidate",
+            selection,
+            session,
+            configuration,
+            false,
+            matchResult,
+          );
+        }
       }
     }
     if (matches.length > 1) {
       throw ambiguousSessionError();
     }
     return matches[0];
+  }
+
+  #logStartTimeoutDiagnostics(
+    configuration: UnityLaunchConfiguration,
+    knownSessionRefs: ReadonlySet<string>,
+    waitStartedAt: number,
+  ): void {
+    const live = this.#sessions.list();
+    let newSessionCount = 0;
+    for (const selection of live) {
+      if (!knownSessionRefs.has(selection.sessionRef)) {
+        newSessionCount += 1;
+      }
+    }
+    emitDiagnostic(this.#diagnostics, "start_configuration.timeout", {
+      elapsedMs: Math.max(0, this.#now() - waitStartedAt),
+      timeoutMs: this.#sessionTrackTimeoutMs,
+      liveSessionCount: live.length,
+      newSessionCount,
+    });
+    for (const selection of live) {
+      let session: vscode.DebugSession;
+      try {
+        session = this.#sessions.resolveDebugSession(selection);
+      } catch {
+        continue;
+      }
+      const knownBeforeStart = knownSessionRefs.has(selection.sessionRef);
+      const matchResult = knownBeforeStart
+        ? "known_before_start"
+        : !selection.tracked
+        ? "not_tracked"
+        : diagnoseConfigurationMatch(
+          session,
+          configuration,
+          configuration.explicitEndPoint,
+        );
+      this.#emitCandidateDiagnostic(
+        "start_configuration.timeout_candidate",
+        selection,
+        session,
+        configuration,
+        knownBeforeStart,
+        matchResult,
+      );
+    }
+  }
+
+  #emitCandidateDiagnostic(
+    event: string,
+    selection: SessionSelection,
+    session: vscode.DebugSession,
+    configuration: UnityLaunchConfiguration,
+    knownBeforeStart: boolean,
+    mismatch: string,
+  ): void {
+    emitDiagnostic(this.#diagnostics, event, {
+      sessionRef: selection.sessionRef,
+      tracked: selection.tracked,
+      knownBeforeStart,
+      mismatch,
+      sessionNameMatches: session.name === configuration.name,
+      ...sessionConfigurationSummary(session),
+    });
   }
 
   async #invokeStartDebugging(
@@ -1962,27 +2111,60 @@ function sessionMatchesConfiguration(
   configuration: UnityLaunchConfiguration,
   requireExplicitEndpoint: boolean,
 ): boolean {
+  return diagnoseConfigurationMatch(
+    session,
+    configuration,
+    requireExplicitEndpoint,
+  ) === "matched";
+}
+
+function diagnoseConfigurationMatch(
+  session: vscode.DebugSession,
+  configuration: UnityLaunchConfiguration,
+  requireExplicitEndpoint: boolean,
+): string {
   const record = asRecord(session.configuration);
-  if (
-    record === undefined ||
-    record.type !== DEBUG_TYPE ||
-    record.name !== configuration.name ||
-    record.request !== configuration.request
-  ) {
-    return false;
+  if (record === undefined) {
+    return "configuration_not_object";
+  }
+  if (record.type !== DEBUG_TYPE) {
+    return "type_mismatch";
+  }
+  if (record.name !== configuration.name) {
+    return "name_mismatch";
+  }
+  if (record.request !== configuration.request) {
+    return "request_mismatch";
   }
   const folder = session.workspaceFolder?.uri.fsPath;
-  if (
-    folder === undefined ||
-    canonicalPathKey(folder) !== canonicalPathKey(configuration.workspaceRoot)
-  ) {
-    return false;
+  if (folder === undefined) {
+    return "workspace_folder_missing";
+  }
+  if (canonicalPathKey(folder) !== canonicalPathKey(configuration.workspaceRoot)) {
+    return "workspace_root_mismatch";
   }
   if (!requireExplicitEndpoint) {
-    return true;
+    return "matched";
   }
-  return configuration.endPoint !== undefined &&
-    explicitEndpoint(record.endPoint) === configuration.endPoint;
+  if (configuration.endPoint === undefined) {
+    return "endpoint_missing";
+  }
+  const sessionEndPoint = explicitEndpoint(record.endPoint);
+  if (sessionEndPoint === undefined) {
+    return "endpoint_missing";
+  }
+  if (sessionEndPoint !== configuration.endPoint) {
+    return "endpoint_mismatch";
+  }
+  return "matched";
+}
+
+function isStructuredToolError(error: unknown): boolean {
+  try {
+    return STRUCTURED_TOOL_ERROR_SCHEMA.safeParse(error).success;
+  } catch {
+    return false;
+  }
 }
 
 function explicitEndpoint(value: unknown): string | undefined {

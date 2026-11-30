@@ -95,6 +95,7 @@ describe("DapGateway", () => {
     const gateway = new DapGateway();
 
     await expect(gateway.pause(session, 7)).resolves.toBeUndefined();
+    await expect(gateway.continue(session, 7)).resolves.toBeUndefined();
     await expect(gateway.stepIn(session, 7)).resolves.toBeUndefined();
     await expect(gateway.next(session, 7)).resolves.toBeUndefined();
     await expect(gateway.stepOut(session, 7)).resolves.toBeUndefined();
@@ -105,9 +106,85 @@ describe("DapGateway", () => {
     const gateway = new DapGateway();
 
     await expect(gateway.pause(session, 7)).resolves.toBeUndefined();
+    await expect(gateway.continue(session, 7)).resolves.toBeUndefined();
     await expect(gateway.stepIn(session, 7)).resolves.toBeUndefined();
     await expect(gateway.next(session, 7)).resolves.toBeUndefined();
     await expect(gateway.stepOut(session, 7)).resolves.toBeUndefined();
+  });
+
+  it("rejects actual DAP errors and malformed bodies for continue", async () => {
+    const rejectingSession = {
+      customRequest: vi.fn(async () => {
+        throw new Error("Thread is not stopped");
+      }),
+    } as unknown as vscode.DebugSession;
+    await expect(new DapGateway().continue(rejectingSession, 7))
+      .rejects.toMatchObject({ code: "DAP_FAILURE" });
+
+    for (const invalid of [false, "ok", 42, [], { allThreadsContinued: "true" }]) {
+      await expect(new DapGateway().continue(sessionWith(invalid), 7))
+        .rejects.toMatchObject({ code: "DAP_FAILURE" });
+    }
+  });
+
+  it("records sanitized diagnostics for DAP failures without exposing private paths or expressions", async () => {
+    const events: Array<{ event: string; details?: Record<string, unknown> }> = [];
+    const gateway = new DapGateway((event, details) => {
+      events.push({ event, details });
+    });
+
+    const rejectingControl = {
+      customRequest: vi.fn(async () => {
+        const error = new Error("Continue rejected at C:\\private\\Player.cs") as Error & { code?: string };
+        error.code = "E_NOT_STOPPED";
+        throw error;
+      }),
+    } as unknown as vscode.DebugSession;
+    await expect(gateway.continue(rejectingControl, 7)).rejects.toMatchObject({ code: "DAP_FAILURE" });
+
+    const rejectingEval = {
+      customRequest: vi.fn(async () => {
+        throw new Error("Failed evaluating secretToken == 12345");
+      }),
+    } as unknown as vscode.DebugSession;
+    await expect(gateway.evaluateSafe(rejectingEval, 4, "secretToken == 12345"))
+      .rejects.toMatchObject({ code: "DAP_FAILURE" });
+
+    await expect(gateway.continue(sessionWith("unexpected-string"), 7))
+      .rejects.toMatchObject({ code: "DAP_FAILURE" });
+
+    expect(events).toEqual([
+      {
+        event: "dap.failure",
+        details: {
+          command: "continue",
+          stage: "custom_request",
+          errorName: "Error",
+          errorCode: "E_NOT_STOPPED",
+          detail: "Continue rejected at <path>",
+        },
+      },
+      {
+        event: "dap.failure",
+        details: {
+          command: "evaluate",
+          stage: "custom_request",
+          errorName: "Error",
+        },
+      },
+      {
+        event: "dap.failure",
+        details: {
+          command: "continue",
+          stage: "parse_response",
+          responseType: "string",
+          errorName: "TypeError",
+          detail: "invalid DAP response",
+        },
+      },
+    ]);
+    expect(JSON.stringify(events)).not.toContain("C:\\\\private");
+    expect(JSON.stringify(events)).not.toContain("secretToken");
   });
 
   it.each([

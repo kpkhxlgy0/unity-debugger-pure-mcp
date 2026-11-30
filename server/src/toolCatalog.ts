@@ -8,6 +8,9 @@ import type {
 import { z } from "zod";
 
 import {
+  MAX_BRIDGE_SUCCESS_RESULT_BYTES,
+} from "../../src/bridge/framing.js";
+import {
   TOOL_NAMES,
   type ToolName,
 } from "../../src/bridge/protocol.js";
@@ -44,6 +47,7 @@ import {
   STRUCTURED_TOOL_ERROR_SCHEMA,
   TOOL_ERROR_CODE_SCHEMA,
   dapFailureError,
+  resultTooLargeError,
   type StructuredToolError,
 } from "../../src/tools/errors.js";
 import { BridgeCallError } from "./bridgeClient.js";
@@ -502,11 +506,15 @@ export function createUnityDebuggerMcpServer(bridge: BridgeToolCaller): McpServe
           extra.signal,
         );
         const structuredContent = definition.successSchema.parse(bridgeResult) as Record<string, unknown>;
+        const text = JSON.stringify(structuredContent);
+        if (Buffer.byteLength(text, "utf8") > MAX_BRIDGE_SUCCESS_RESULT_BYTES) {
+          throw new BridgeCallError(resultTooLargeError());
+        }
         return {
           structuredContent,
           content: [{
             type: "text" as const,
-            text: successSummary(definition.name, structuredContent),
+            text,
           }],
         };
       } catch (error) {
@@ -628,94 +636,6 @@ function errorResult(error: unknown): CallToolResult {
       text: boundedText(`${safeDetail.code}: ${safeDetail.message}`),
     }],
   };
-}
-
-function successSummary(name: ToolName, result: Record<string, unknown>): string {
-  let summary: string;
-  switch (name) {
-    case "unity_debug_list_targets":
-      summary = `Found ${arrayLength(result.targets)} debugger targets.`;
-      break;
-    case "unity_debug_attach":
-      summary = result.reused === true
-        ? "Selected an existing Unity debugger session."
-        : "Started and selected a Unity debugger session.";
-      break;
-    case "unity_debug_list_sessions":
-      summary = `Found ${arrayLength(result.sessions)} debugger sessions.`;
-      break;
-    case "unity_debug_select_session":
-      summary = "Selected an existing Unity debugger session.";
-      break;
-    case "unity_debug_list_configurations":
-      summary = `Found ${arrayLength(result.configurations)} debugger configurations.`;
-      break;
-    case "unity_debug_start_configuration":
-      summary = result.reused === true
-        ? "Selected an existing Unity debugger session for this configuration."
-        : "Started and selected a Unity debugger configuration.";
-      break;
-    case "unity_debug_status":
-      summary = result.session === null
-        ? "No Unity debugger session is selected."
-        : `Unity debugger state: ${String(result.state)}.`;
-      break;
-    case "unity_debug_disconnect":
-      summary = result.terminated === true
-        ? "Terminated the selected Unity debugger session."
-        : "Released the MCP debugger selection.";
-      break;
-    case "unity_debug_list_breakpoints":
-      summary = `Returned ${arrayLength(result.breakpoints)} workspace breakpoints.`;
-      break;
-    case "unity_debug_add_breakpoint":
-      summary = "Added an MCP-owned source breakpoint.";
-      break;
-    case "unity_debug_remove_breakpoint":
-      summary = "Removed the MCP-owned source breakpoint.";
-      break;
-    case "unity_debug_set_exception_breakpoints":
-      summary = `Exception break mode: ${String(result.mode)}.`;
-      break;
-    case "unity_debug_threads":
-      summary = `Returned ${arrayLength(result.threads)} debugger threads.`;
-      break;
-    case "unity_debug_stack_trace":
-      summary = `Returned ${arrayLength(result.frames)} stack frames.`;
-      break;
-    case "unity_debug_scopes":
-      summary = `Returned ${arrayLength(result.scopes)} debugger scopes.`;
-      break;
-    case "unity_debug_variables":
-      summary = `Returned ${arrayLength(result.variables)} debugger variables.`;
-      break;
-    case "unity_debug_snapshot":
-      summary = `Captured ${arrayLength(result.frames)} frames and ${arrayLength(result.variables)} variables.`;
-      break;
-    case "unity_debug_evaluate_safe":
-      summary = "Completed safe debugger evaluation.";
-      break;
-    case "unity_debug_evaluate_explicit":
-      summary = "Completed explicitly authorized debugger evaluation.";
-      break;
-    case "unity_debug_pause":
-      summary = "Requested debugger pause.";
-      break;
-    case "unity_debug_continue":
-      summary = "Requested debugger continue.";
-      break;
-    case "unity_debug_step":
-      summary = `Requested debugger step ${String(result.kind)}.`;
-      break;
-    case "unity_debug_wait_for_event":
-      summary = "Received a matching debugger event.";
-      break;
-  }
-  return boundedText(summary);
-}
-
-function arrayLength(value: unknown): number {
-  return Array.isArray(value) ? value.length : 0;
 }
 
 function boundedText(value: string): string {

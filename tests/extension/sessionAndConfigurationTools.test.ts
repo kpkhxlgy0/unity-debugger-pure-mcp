@@ -3,6 +3,10 @@ import { describe, expect, it, vi } from "vitest";
 import type * as vscode from "vscode";
 
 import { SessionCommandQueue } from "../../src/debug/commandQueue.js";
+import {
+  formatDiagnosticLine,
+  type DiagnosticFields,
+} from "../../src/debug/diagnostics.js";
 import { SessionRegistry } from "../../src/debug/sessionRegistry.js";
 import type { DebugSessionState } from "../../src/debug/stateProjector.js";
 import type { PublicEditorTarget } from "../../src/dependencyAdapter.js";
@@ -83,6 +87,7 @@ interface HarnessOptions {
   readonly trusted?: boolean;
   readonly roots?: readonly string[];
   readonly sessionTrackTimeoutMs?: number;
+  readonly onDiagnostic?: (event: string, details?: DiagnosticFields) => void;
 }
 
 function harness(options: HarnessOptions = {}) {
@@ -120,6 +125,7 @@ function harness(options: HarnessOptions = {}) {
     stateForSession: (session) => states.get(session.id),
     launchConfigurations: { read: readLaunchConfiguration },
     sessionTrackTimeoutMs: options.sessionTrackTimeoutMs ?? 5_000,
+    diagnostics: options.onDiagnostic,
   });
 
   function track(session: vscode.DebugSession, tracked = true) {
@@ -692,5 +698,81 @@ describe("launch configuration tools", () => {
 
     expect(startAttach).toHaveBeenCalledWith(firstTarget.targetId);
     expect(startDebugging).not.toHaveBeenCalled();
+  });
+
+  it("emits sanitized start and timeout diagnostics with candidate mismatch reasons", async () => {
+    const events: Array<{ event: string; details?: DiagnosticFields }> = [];
+    const { dispatcher, launchFiles, startDebugging, track } = harness({
+      roots: [firstRoot],
+      sessionTrackTimeoutMs: 25,
+      onDiagnostic: (event, details) => events.push({ event, details }),
+    });
+    launchFiles.set(firstRoot, endpointLaunch());
+    const rawId = "raw-vscode-id-must-not-leak";
+    startDebugging.mockImplementation(async () => {
+      track(debugSession({
+        id: rawId,
+        name: configurationName,
+        configuration: {
+          type: "unity-debugger-pure",
+          name: configurationName,
+          request: "attach",
+          secretToken: "SUPER_SECRET_TOKEN",
+        },
+      }));
+      return true;
+    });
+
+    await expect(dispatcher.call("unity_debug_start_configuration", {
+      name: configurationName,
+    }, "client-1")).rejects.toMatchObject({ code: "TIMEOUT" });
+
+    expect(events.map((entry) => entry.event)).toEqual([
+      "start_configuration.begin",
+      "start_configuration.returned",
+      "start_configuration.candidate",
+      "start_configuration.timeout",
+      "start_configuration.timeout_candidate",
+    ]);
+    expect(events[0]?.details).toMatchObject({
+      request: "attach",
+      explicitEndPoint: true,
+      knownSessionCount: 0,
+      timeoutMs: 25,
+    });
+    expect(events[1]?.details).toMatchObject({
+      started: true,
+      liveSessionCount: 1,
+    });
+    expect(events[2]?.details).toMatchObject({
+      tracked: true,
+      knownBeforeStart: false,
+      mismatch: "endpoint_missing",
+      sessionNameMatches: true,
+      hasWorkspaceFolder: true,
+      hasConfiguration: true,
+      configHasType: true,
+      configHasName: true,
+      configHasRequest: true,
+      configHasEndPoint: false,
+    });
+    expect(events[3]?.details).toMatchObject({
+      timeoutMs: 25,
+      liveSessionCount: 1,
+      newSessionCount: 1,
+    });
+    expect(events[4]?.details).toMatchObject({
+      tracked: true,
+      mismatch: "endpoint_missing",
+      configHasEndPoint: false,
+    });
+
+    const formatted = events.map((entry) =>
+      formatDiagnosticLine(entry.event, entry.details, "2026-12-01T00:00:00.000Z")
+    ).join("\n");
+    expect(formatted).not.toContain(rawId);
+    expect(formatted).not.toContain(endpoint);
+    expect(formatted).not.toContain("SUPER_SECRET_TOKEN");
+    expect(formatted).not.toContain(firstRoot);
   });
 });

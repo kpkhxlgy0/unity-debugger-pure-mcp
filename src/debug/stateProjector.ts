@@ -50,9 +50,18 @@ export interface ProjectedStateEvent {
 
 const RELOAD_DETECTED_PREFIX = "Domain Reload detected; waiting for assemblies.";
 const RELOAD_COMPLETE_PREFIX = "Domain Reload complete;";
+const MAX_PENDING_RESUME_REQUESTS = 64;
+const RESUME_COMMANDS = new Set(["continue", "next", "stepIn", "stepOut"]);
+
+interface PendingResumeRequest {
+  readonly command: string;
+  readonly stopGeneration: number | undefined;
+  readonly threadId: number | undefined;
+}
 
 export class StateProjector {
   readonly #sequencer: EventSequenceCursor;
+  readonly #pendingResumeRequests = new Map<number, PendingResumeRequest>();
   #state: DebugSessionState;
 
   public constructor(sequencer: EventSequenceCursor = new EventSequencer()) {
@@ -73,6 +82,17 @@ export class StateProjector {
     return this.#state;
   }
 
+  public observeClientMessage(message: unknown): void {
+    if (this.#state.phase === "terminated") {
+      return;
+    }
+    try {
+      this.#observeClientMessage(message);
+    } catch {
+      // Ignore malformed client-side DAP messages.
+    }
+  }
+
   public acceptAdapterMessage(message: unknown): ProjectedStateEvent | undefined {
     if (this.#state.phase === "terminated") {
       return undefined;
@@ -84,23 +104,65 @@ export class StateProjector {
     }
   }
 
+  #observeClientMessage(message: unknown): void {
+    if (!isRecord(message) || message.type !== "request") {
+      return;
+    }
+    const command = message.command;
+    const seq = message.seq;
+    if (
+      typeof command !== "string" ||
+      !RESUME_COMMANDS.has(command) ||
+      !Number.isSafeInteger(seq)
+    ) {
+      return;
+    }
+    const args = isRecord(message.arguments) ? message.arguments : undefined;
+    const threadId = args !== undefined && Number.isSafeInteger(args.threadId)
+      ? (args.threadId as number)
+      : undefined;
+    const requestSeq = seq as number;
+    this.#pendingResumeRequests.delete(requestSeq);
+    if (this.#pendingResumeRequests.size >= MAX_PENDING_RESUME_REQUESTS) {
+      const oldest = this.#pendingResumeRequests.keys().next().value;
+      if (oldest !== undefined) {
+        this.#pendingResumeRequests.delete(oldest);
+      }
+    }
+    this.#pendingResumeRequests.set(
+      requestSeq,
+      Object.freeze({
+        command,
+        stopGeneration: this.#state.phase === "stopped"
+          ? this.#state.stopGeneration
+          : undefined,
+        threadId,
+      }),
+    );
+  }
+
   #acceptAdapterMessage(message: unknown): ProjectedStateEvent | undefined {
     if (!isRecord(message)) {
       return undefined;
     }
 
     const type = message.type;
-    if (
-      type === "response" &&
-      this.#state.phase === "starting" &&
-      message.command === "attach" &&
-      message.success === true
-    ) {
-      this.#state = frozenState(
-        "running",
-        this.#state.stopGeneration,
-        this.#sequencer.current,
-      );
+    if (type === "response") {
+      if (
+        this.#state.phase === "starting" &&
+        message.command === "attach" &&
+        message.success === true
+      ) {
+        this.#state = frozenState(
+          "running",
+          this.#state.stopGeneration,
+          this.#sequencer.current,
+        );
+        return undefined;
+      }
+      if (typeof message.command === "string" && RESUME_COMMANDS.has(message.command)) {
+        return this.#acceptResumeResponse(message.command, message);
+      }
       return undefined;
     }
 
@@ -124,6 +186,7 @@ export class StateProjector {
         return undefined;
       case "terminated":
         if (validOptionalBody(body)) {
+          this.#pendingResumeRequests.clear();
           const invalidatesLiveGeneration =
             this.#state.phase === "stopped" || this.#state.phase === "reloading";
           return this.#transition(
@@ -138,6 +201,53 @@ export class StateProjector {
       default:
         return undefined;
     }
+  }
+
+  #acceptResumeResponse(
+    command: string,
+    message: Record<string, unknown>,
+  ): ProjectedStateEvent | undefined {
+    const requestSeq = message.request_seq;
+    if (!Number.isSafeInteger(requestSeq)) {
+      return undefined;
+    }
+    const seq = requestSeq as number;
+    const pending = this.#pendingResumeRequests.get(seq);
+    this.#pendingResumeRequests.delete(seq);
+    if (
+      message.success !== true ||
+      pending === undefined ||
+      pending.command !== command ||
+      this.#state.phase !== "stopped" ||
+      pending.stopGeneration !== this.#state.stopGeneration
+    ) {
+      return undefined;
+    }
+    const body = message.body;
+    if (!validOptionalResponseBody(body)) {
+      return undefined;
+    }
+    if (command === "continue" && isRecord(body)) {
+      if (
+        body.allThreadsContinued !== undefined &&
+        typeof body.allThreadsContinued !== "boolean"
+      ) {
+        return undefined;
+      }
+      if (
+        body.allThreadsContinued === false &&
+        pending.threadId !== undefined &&
+        this.#state.threadId !== undefined &&
+        pending.threadId !== this.#state.threadId
+      ) {
+        return undefined;
+      }
+    }
+    return this.#transition(
+      "continued",
+      "running",
+      this.#state.stopGeneration + 1,
+    );
   }
 
   #acceptStopped(body: unknown): ProjectedStateEvent | undefined {
@@ -246,6 +356,10 @@ function frozenState(
 
 function validOptionalBody(body: unknown): boolean {
   return body === undefined || isRecord(body);
+}
+
+function validOptionalResponseBody(body: unknown): boolean {
+  return body === undefined || body === null || isRecord(body);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -1,6 +1,12 @@
 import type * as vscode from "vscode";
 
 import { dapFailureError } from "../tools/errors.js";
+import {
+  describeValueType,
+  emitDiagnostic,
+  summarizeErrorForDiagnostics,
+  type DiagnosticSink,
+} from "./diagnostics.js";
 
 export interface DapThread {
   readonly id: number;
@@ -46,8 +52,14 @@ export interface DapEvaluation {
 
 /** The only component which sends and validates raw Debug Adapter Protocol. */
 export class DapGateway {
+  readonly #diagnostics: DiagnosticSink | undefined;
+
+  public constructor(diagnostics?: DiagnosticSink) {
+    this.#diagnostics = diagnostics;
+  }
+
   public threads(session: vscode.DebugSession): Promise<readonly DapThread[]> {
-    return this.#request(session, "threads", {}, parseThreads);
+    return this.#request(session, "threads", () => ({}), parseThreads);
   }
 
   public stackTrace(
@@ -56,28 +68,28 @@ export class DapGateway {
     startFrame: number,
     levels: number,
   ): Promise<DapStackTrace> {
-    return this.#validated(() => this.#request(
+    return this.#request(
       session,
       "stackTrace",
-      {
+      () => ({
         threadId: positiveHandle(threadId),
         startFrame: nonNegativeInteger(startFrame),
         levels: boundedPositiveInteger(levels, 20),
-      },
+      }),
       parseStackTrace,
-    ));
+    );
   }
 
   public scopes(
     session: vscode.DebugSession,
     frameId: number,
   ): Promise<readonly DapScope[]> {
-    return this.#validated(() => this.#request(
+    return this.#request(
       session,
       "scopes",
-      { frameId: positiveHandle(frameId) },
+      () => ({ frameId: positiveHandle(frameId) }),
       parseScopes,
-    ));
+    );
   }
 
   public variables(
@@ -86,16 +98,16 @@ export class DapGateway {
     start: number,
     count: number,
   ): Promise<readonly DapVariable[]> {
-    return this.#validated(() => this.#request(
+    return this.#request(
       session,
       "variables",
-      {
+      () => ({
         variablesReference: positiveHandle(variablesReference),
         start: nonNegativeInteger(start),
         count: boundedPositiveInteger(count, 100),
-      },
+      }),
       parseVariables,
-    ));
+    );
   }
 
   public evaluateSafe(
@@ -140,16 +152,16 @@ export class DapGateway {
     expression: string,
     context: "hover" | "repl",
   ): Promise<DapEvaluation> {
-    return this.#validated(() => this.#request(
+    return this.#request(
       session,
       "evaluate",
-      {
+      () => ({
         frameId: positiveHandle(frameId),
         expression: boundedExpression(expression),
         context,
-      },
+      }),
       parseEvaluation,
-    ));
+    );
   }
 
   async #control(
@@ -157,31 +169,55 @@ export class DapGateway {
     command: "pause" | "continue" | "stepIn" | "next" | "stepOut",
     threadId: number,
   ): Promise<void> {
-    await this.#validated(() => this.#request(
+    await this.#request(
       session,
       command,
-      { threadId: positiveHandle(threadId) },
-      (value) => parseControlResponse(value, command !== "continue"),
-    ));
-  }
-
-  async #validated<T>(operation: () => Promise<T>): Promise<T> {
-    try {
-      return await operation();
-    } catch {
-      throw Object.freeze(dapFailureError());
-    }
+      () => ({ threadId: positiveHandle(threadId) }),
+      parseControlResponse,
+    );
   }
 
   async #request<T>(
     session: vscode.DebugSession,
     command: string,
-    body: Readonly<Record<string, unknown>>,
+    buildBody: () => Readonly<Record<string, unknown>>,
     parse: (value: unknown) => T,
   ): Promise<T> {
+    let body: Readonly<Record<string, unknown>>;
     try {
-      return parse(await session.customRequest(command, body));
-    } catch {
+      body = buildBody();
+    } catch (error) {
+      emitDiagnostic(this.#diagnostics, "dap.failure", {
+        command,
+        stage: "validate_args",
+        ...summarizeErrorForDiagnostics(error),
+      });
+      throw Object.freeze(dapFailureError());
+    }
+
+    let raw: unknown;
+    try {
+      raw = await session.customRequest(command, body);
+    } catch (error) {
+      emitDiagnostic(this.#diagnostics, "dap.failure", {
+        command,
+        stage: "custom_request",
+        ...summarizeErrorForDiagnostics(error, {
+          includeMessage: command !== "evaluate",
+        }),
+      });
+      throw Object.freeze(dapFailureError());
+    }
+
+    try {
+      return parse(raw);
+    } catch (error) {
+      emitDiagnostic(this.#diagnostics, "dap.failure", {
+        command,
+        stage: "parse_response",
+        responseType: describeValueType(raw),
+        ...summarizeErrorForDiagnostics(error),
+      });
       throw Object.freeze(dapFailureError());
     }
   }
@@ -285,8 +321,8 @@ function parseEvaluation(value: unknown): DapEvaluation {
   return Object.freeze(result);
 }
 
-function parseControlResponse(value: unknown, allowsUndefined: boolean): void {
-  if (allowsUndefined && (value === undefined || value === null)) {
+function parseControlResponse(value: unknown): void {
+  if (value === undefined || value === null) {
     return;
   }
   const input = record(value);

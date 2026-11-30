@@ -110,6 +110,7 @@ function harness(options: {
   readonly failCommands?: boolean;
   readonly platform?: NodeJS.Platform;
   readonly arch?: string;
+  readonly diagnostics?: ExtensionCompositionBoundary["diagnostics"];
 } = {}) {
   const log: string[] = [];
   const listeners: ListenerSet = {};
@@ -143,6 +144,7 @@ function harness(options: {
   const boundary: ExtensionCompositionBoundary = {
     platform: options.platform ?? "win32",
     arch: options.arch ?? "x64",
+    diagnostics: options.diagnostics,
     hasRequiredCapabilities: () => true,
     getDebuggerExtension: () => ({
       activate: vi.fn(async () => {
@@ -701,5 +703,97 @@ describe("MCP companion extension composition", () => {
       "dispose:terminate",
       "dispose:start",
     ]);
+  });
+
+  it("tracks IDE-initiated continue and step responses through onWillReceiveMessage and logs safe diagnostics", async () => {
+    const diagnostics: Array<{ event: string; details?: Record<string, unknown> }> = [];
+    const active = session("secret-raw-session-id");
+    active.customRequest.mockImplementation(async (command: string) => {
+      if (command === "threads") {
+        return { threads: [{ id: 7, name: "Main Thread" }] };
+      }
+      return null;
+    });
+    const setup = harness({
+      diagnostics: (event, details) => {
+        diagnostics.push({ event, details });
+      },
+    });
+    const runtime = await activateWithDependencies(setup.context, setup.boundary);
+    const bridge = setup.bridge();
+
+    setup.listeners.start?.(active as unknown as vscode.DebugSession);
+    const tracker = await setup.listeners.tracker!.createDebugAdapterTracker(
+      active as unknown as vscode.DebugSession,
+    );
+    expect(tracker).toBeDefined();
+    tracker!.onDidSendMessage?.({ type: "response", command: "attach", success: true });
+    tracker!.onDidSendMessage?.({
+      type: "event",
+      event: "stopped",
+      body: { reason: "pause", threadId: 7 },
+    });
+
+    const threads = await request(bridge, "unity_debug_threads", {}) as {
+      threads: Array<{ threadRef: string }>;
+    };
+    expect(threads.threads).toHaveLength(1);
+
+    // IDE sends continue; state remains stopped until adapter responds with success.
+    tracker!.onWillReceiveMessage?.({
+      seq: 50,
+      type: "request",
+      command: "continue",
+      arguments: { threadId: 7 },
+    });
+    await expect(request(bridge, "unity_debug_status", {})).resolves.toMatchObject({
+      state: "stopped",
+      stopGeneration: 1,
+    });
+
+    // Adapter responds to continue with no continued event.
+    tracker!.onDidSendMessage?.({
+      type: "response",
+      request_seq: 50,
+      command: "continue",
+      success: true,
+      body: null,
+    });
+    await expect(request(bridge, "unity_debug_status", {})).resolves.toMatchObject({
+      state: "running",
+      stopGeneration: 2,
+    });
+
+    // Stale thread reference from before IDE continue cannot be used, and pause now succeeds.
+    await expect(request(bridge, "unity_debug_stack_trace", {
+      threadRef: threads.threads[0]!.threadRef,
+    })).rejects.toMatchObject({ code: "NOT_STOPPED" });
+    await expect(request(bridge, "unity_debug_pause", {})).resolves.toMatchObject({
+      state: "running",
+      transitioning: true,
+    });
+
+    // Failed adapter control response is recorded safely without leaking raw session ID.
+    tracker!.onDidSendMessage?.({
+      type: "response",
+      request_seq: 51,
+      command: "continue",
+      success: false,
+      message: "Not stopped at C:\\private\\Game.cs",
+    });
+
+    expect(diagnostics.map((entry) => entry.event)).toEqual([
+      "session.started",
+      "session.tracker_registered",
+      "adapter.control_response_failed",
+    ]);
+    expect(diagnostics[2]?.details).toMatchObject({
+      command: "continue",
+      detail: "Not stopped at <path>",
+    });
+    expect(JSON.stringify(diagnostics)).not.toContain("secret-raw-session-id");
+    expect(JSON.stringify(diagnostics)).not.toContain("C:\\\\private");
+
+    await runtime.dispose();
   });
 });

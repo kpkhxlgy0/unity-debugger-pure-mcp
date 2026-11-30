@@ -267,7 +267,7 @@ describe("Unity debugger MCP tool catalog", () => {
     }).success).toBe(false);
   });
 
-  it("returns validated success as structured content and a bounded summary", async () => {
+  it("returns validated success as structured content and matching JSON text", async () => {
     const bridge = {
       callTool: vi.fn().mockResolvedValue({
         session: null,
@@ -283,13 +283,14 @@ describe("Unity debugger MCP tool catalog", () => {
     expect(bridge.callTool.mock.calls[0]?.[0]).toBe("unity_debug_status");
     expect(bridge.callTool.mock.calls[0]?.[1]).toEqual({});
     expect(bridge.callTool.mock.calls[0]?.[2]).toBeInstanceOf(AbortSignal);
+    const expected = {
+      session: null,
+      state: "not-attached",
+      eventSequence: 0,
+    };
     expect(result).toMatchObject({
-      structuredContent: {
-        session: null,
-        state: "not-attached",
-        eventSequence: 0,
-      },
-      content: [{ type: "text", text: "No Unity debugger session is selected." }],
+      structuredContent: expected,
+      content: [{ type: "text", text: JSON.stringify(expected) }],
     });
     expect(result.isError).not.toBe(true);
   });
@@ -317,6 +318,12 @@ describe("Unity debugger MCP tool catalog", () => {
       const result = await client.callTool({ name, arguments: fixture.input });
       expect(result.isError, name).not.toBe(true);
       expect(result.structuredContent, name).toEqual(fixture.result);
+      expect(result.content, name).toEqual([{
+        type: "text",
+        text: JSON.stringify(fixture.result),
+      }]);
+      const text = ((result as { content: readonly { text: string }[] }).content[0]!).text;
+      expect(JSON.parse(text), name).toEqual(fixture.result);
     }
 
     expect(bridge.callTool).toHaveBeenCalledTimes(TOOL_NAMES.length);
@@ -487,8 +494,8 @@ describe("Unity debugger MCP tool catalog", () => {
     expect(serialized).not.toContain("Zod");
   });
 
-  it("keeps variables and snapshot text summaries short instead of copying payloads", async () => {
-    const huge = "v".repeat(4_096);
+  it("returns parseable JSON text within the bridge byte limit and rejects oversized text payloads", async () => {
+    const boundedValue = "v".repeat(4_096);
     const bridge = {
       callTool: vi.fn().mockResolvedValue({
         sessionRef: "opaque-session",
@@ -497,7 +504,8 @@ describe("Unity debugger MCP tool catalog", () => {
         eventSequence: 4,
         variables: Array.from({ length: 100 }, (_, index) => ({
           name: `value-${index}`,
-          value: huge,
+          value: boundedValue,
+          variablesRef: `opaque-var-${index}`,
         })),
       }),
     } satisfies BridgeToolCaller;
@@ -509,8 +517,28 @@ describe("Unity debugger MCP tool catalog", () => {
     });
 
     const text = ((result as { content: readonly { text: string }[] }).content[0]!).text;
-    expect(text.length).toBeLessThanOrEqual(256);
-    expect(text).not.toContain(huge);
-    expect(text).toBe("Returned 100 debugger variables.");
+    expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(768 * 1_024);
+    expect(JSON.parse(text)).toEqual(result.structuredContent);
+
+    const multibyte = "汉".repeat(4_096);
+    bridge.callTool.mockResolvedValueOnce({
+      sessionRef: "opaque-session",
+      state: "stopped",
+      stopGeneration: 2,
+      eventSequence: 4,
+      variables: Array.from({ length: 100 }, (_, index) => ({
+        name: `wide-${index}`,
+        value: multibyte,
+      })),
+    });
+
+    const oversized = await client.callTool({
+      name: "unity_debug_variables",
+      arguments: { variablesRef: "opaque-variables" },
+    });
+    expect(oversized).toMatchObject({
+      isError: true,
+      structuredContent: { code: "RESULT_TOO_LARGE" },
+    });
   });
 });

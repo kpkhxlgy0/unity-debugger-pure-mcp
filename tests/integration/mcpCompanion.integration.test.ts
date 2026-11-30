@@ -510,9 +510,12 @@ async function success(
   const response = result as {
     readonly isError?: boolean;
     readonly structuredContent?: Record<string, unknown>;
+    readonly content?: readonly { readonly type: string; readonly text?: string }[];
   };
   expect(response.isError, `${name}: ${JSON.stringify(result)}`).not.toBe(true);
   expect(response.structuredContent).toBeDefined();
+  expect(response.content?.[0]?.type).toBe("text");
+  expect(JSON.parse(response.content![0]!.text!)).toEqual(response.structuredContent);
   return response.structuredContent!;
 }
 

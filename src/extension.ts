@@ -10,6 +10,13 @@ import {
 import { BreakpointRegistry } from "./debug/breakpointRegistry.js";
 import { SessionCommandQueue } from "./debug/commandQueue.js";
 import { DapGateway } from "./debug/dapGateway.js";
+import {
+  emitDiagnostic,
+  formatDiagnosticLine,
+  sanitizeDiagnosticText,
+  sessionConfigurationSummary,
+  type DiagnosticSink,
+} from "./debug/diagnostics.js";
 import { EventBuffer } from "./debug/eventBuffer.js";
 import { ReferenceStore } from "./debug/referenceStore.js";
 import { SessionRegistry } from "./debug/sessionRegistry.js";
@@ -32,6 +39,14 @@ import { ToolDispatcher } from "./tools/toolDispatcher.js";
 import { notAttachedError } from "./tools/errors.js";
 
 const DEBUG_TYPE = "unity-debugger-pure";
+const CONTROL_DIAGNOSTIC_COMMANDS = new Set([
+  "pause",
+  "continue",
+  "next",
+  "stepIn",
+  "stepOut",
+  "setExceptionBreakpoints",
+]);
 
 interface DebuggerExtensionLike {
   activate(): unknown;
@@ -57,6 +72,7 @@ export interface ExtensionCompositionBoundary {
   readonly executable: string;
   readonly version: string;
   readonly statExecutable?: (executable: string) => Promise<FileStatus>;
+  readonly diagnostics?: DiagnosticSink;
   hasRequiredCapabilities(): boolean;
   getDebuggerExtension(id: string): DebuggerExtensionLike | undefined;
   isWorkspaceTrusted(): boolean;
@@ -105,11 +121,18 @@ interface SessionRuntime {
 let activeRuntime: ExtensionRuntime | undefined;
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
-  const runtime = await activateWithDependencies(
-    context,
-    productionBoundary(context),
-  );
-  activeRuntime = runtime;
+  const channel = vscode.window.createOutputChannel("Unity Debugger Pure MCP");
+  try {
+    const runtime = await activateWithDependencies(
+      context,
+      productionBoundary(context, channel),
+    );
+    context.subscriptions.push(channel);
+    activeRuntime = runtime;
+  } catch (error) {
+    channel.dispose();
+    throw error;
+  }
 }
 
 export async function deactivate(): Promise<void> {
@@ -131,7 +154,7 @@ export async function activateWithDependencies(
   const queue = new SessionCommandQueue();
   const references = new ReferenceStore();
   const breakpoints = new BreakpointRegistry();
-  const dap = new DapGateway();
+  const dap = new DapGateway(boundary.diagnostics);
   const runtimeBySessionId = new Map<string, SessionRuntime>();
   const runtimeBySessionRef = new Map<string, SessionRuntime>();
   const lifecycleDisposables: vscode.Disposable[] = [];
@@ -217,10 +240,12 @@ export async function activateWithDependencies(
     references,
     dap,
     eventsForSession: (sessionRef) => runtimeBySessionRef.get(sessionRef)?.events,
+    diagnostics: boundary.diagnostics,
   });
 
   const acceptAdapterMessage = (runtime: SessionRuntime, message: unknown): void => {
     try {
+      logFailedControlResponse(boundary.diagnostics, runtime.sessionRef, message);
       const before = runtime.projector.snapshot();
       const projected = runtime.projector.acceptAdapterMessage(message);
       let appended = false;
@@ -291,10 +316,26 @@ export async function activateWithDependencies(
       });
       runtimeBySessionId.set(session.id, runtime);
       runtimeBySessionRef.set(selection.sessionRef, runtime);
+      emitDiagnostic(boundary.diagnostics, "session.tracker_registered", {
+        sessionRef: selection.sessionRef,
+        tracked: selection.tracked,
+        ...sessionConfigurationSummary(session),
+      });
       dispatcher.onSessionStateChanged(selection.sessionRef);
+    } else {
+      emitDiagnostic(boundary.diagnostics, "session.tracker_registered", {
+        sessionRef: selection.sessionRef,
+        tracked: selection.tracked,
+        ...sessionConfigurationSummary(session),
+      });
     }
     const captured = runtime;
     return Object.freeze({
+      onWillReceiveMessage(message: unknown) {
+        if (runtimeBySessionId.get(session.id) === captured) {
+          captured.projector.observeClientMessage(message);
+        }
+      },
       onDidSendMessage(message: unknown) {
         if (runtimeBySessionId.get(session.id) === captured) {
           acceptAdapterMessage(captured, message);
@@ -362,7 +403,14 @@ export async function activateWithDependencies(
             return;
           }
           removeReplacedSession(session);
-          sessions.register(session, false);
+          const selection = sessions.register(session, false);
+          if (selection !== undefined) {
+            emitDiagnostic(boundary.diagnostics, "session.started", {
+              sessionRef: selection.sessionRef,
+              tracked: selection.tracked,
+              ...sessionConfigurationSummary(session),
+            });
+          }
         } catch {
           // Ignore malformed external session objects.
         }
@@ -502,6 +550,7 @@ function validateHost(boundary: ExtensionCompositionBoundary): void {
 
 function productionBoundary(
   context: vscode.ExtensionContext,
+  diagnosticsChannel: vscode.OutputChannel,
 ): ExtensionCompositionBoundary {
   const version = readVersion(context);
   return {
@@ -509,6 +558,9 @@ function productionBoundary(
     arch: process.arch,
     executable: context.asAbsolutePath(path.join("dist", "mcp-bridge.exe")),
     version,
+    diagnostics: (event, details) => {
+      diagnosticsChannel.appendLine(formatDiagnosticLine(event, details));
+    },
     hasRequiredCapabilities: () =>
       typeof vscode.workspace.isTrusted === "boolean" &&
       typeof vscode.lm.registerMcpServerDefinitionProvider === "function",
@@ -571,6 +623,31 @@ function readVersion(context: vscode.ExtensionContext): string {
     throw new Error("The companion extension manifest version is invalid.");
   }
   return value;
+}
+
+function logFailedControlResponse(
+  diagnostics: DiagnosticSink | undefined,
+  sessionRef: string,
+  message: unknown,
+): void {
+  if (
+    diagnostics === undefined ||
+    !isRecord(message) ||
+    message.type !== "response" ||
+    message.success !== false ||
+    typeof message.command !== "string" ||
+    !CONTROL_DIAGNOSTIC_COMMANDS.has(message.command)
+  ) {
+    return;
+  }
+  const detail = typeof message.message === "string" && message.message.length > 0
+    ? sanitizeDiagnosticText(message.message)
+    : undefined;
+  emitDiagnostic(diagnostics, "adapter.control_response_failed", {
+    sessionRef,
+    command: message.command,
+    ...(detail === undefined ? {} : { detail }),
+  });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
